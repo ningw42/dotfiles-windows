@@ -227,7 +227,7 @@ sha256 = "7947f50a0f32f9fb0052b9d6e206857dff18ac877f736f0d2a866a97ff0df50b"
 
 [external_resources.pins.yazi_mediainfo]
 url = "https://github.com/boydaihungst/mediainfo.yazi/archive/refs/heads/master.zip"
-sha256 = "4948adaec04289e7ad25677e81d2e29696cf6b745e62a8c442145e4b1913c202"
+sha256 = "578a5252e504b007efd5fc717290e9cc97a234cde4eacad67c195999e1dc4271"
 
 [external_resources.pins.yazi_ouch]
 url = "https://raw.githubusercontent.com/ndtoan96/ouch.yazi/main/main.lua"
