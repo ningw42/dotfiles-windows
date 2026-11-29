@@ -632,6 +632,65 @@ properties:
         useLatest: true
 
     # ============================================================
+    # OpenSSH Server
+    # ============================================================
+
+    # Use the native DISM process: the in-process DISM PowerShell provider can
+    # fail to open the online image from WinGet's configuration host (0x80040154).
+    - resource: PSDscResources/Script
+      id: OpenSSHServerCapability
+      directives:
+        description: Install the Windows OpenSSH Server capability
+        securityContext: elevated
+      settings:
+        TestScript: |
+          $info = & "$env:SystemRoot\System32\dism.exe" /English /Online /Get-CapabilityInfo /CapabilityName:OpenSSH.Server~~~~0.0.1.0
+          if ($LASTEXITCODE -ne 0) { throw "DISM capability query failed ($LASTEXITCODE): $($info -join ' ')" }
+          [bool]($info -match '^\s*State\s*:\s*Installed\s*$')
+        SetScript: |
+          $output = & "$env:SystemRoot\System32\dism.exe" /English /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart
+          if ($LASTEXITCODE -eq 3010) { throw 'OpenSSH installation requires a reboot. Restart Windows, then rerun the configuration.' }
+          if ($LASTEXITCODE -ne 0) { throw "DISM capability installation failed ($LASTEXITCODE): $($output -join ' ')" }
+        GetScript: |
+          $info = & "$env:SystemRoot\System32\dism.exe" /English /Online /Get-CapabilityInfo /CapabilityName:OpenSSH.Server~~~~0.0.1.0
+          if ($LASTEXITCODE -ne 0) { throw "DISM capability query failed ($LASTEXITCODE): $($info -join ' ')" }
+          @{ Result = ($info -match '^\s*State\s*:' -join '') }
+
+    # Setup normally creates this rule. Narrow it before starting sshd rather
+    # than adding a second rule alongside a broader Windows default.
+    - resource: NetworkingDsc/Firewall
+      id: OpenSSHServerFirewall
+      dependsOn:
+        - OpenSSHServerCapability
+      directives:
+        description: Allow inbound SSH only from the local subnet on Private networks
+        securityContext: elevated
+      settings:
+        Name: OpenSSH-Server-In-TCP
+        DisplayName: OpenSSH Server (sshd)
+        Ensure: Present
+        Enabled: 'True'
+        Direction: Inbound
+        Action: Allow
+        Protocol: TCP
+        LocalPort: ['22']
+        Profile: [Private]
+        RemoteAddress: [LocalSubnet]
+        Program: '%SystemRoot%\System32\OpenSSH\sshd.exe'
+
+    - resource: PSDscResources/Service
+      id: OpenSSHServerService
+      dependsOn:
+        - OpenSSHServerFirewall
+      directives:
+        description: Start sshd and enable it at boot
+        securityContext: elevated
+      settings:
+        Name: sshd
+        StartupType: Automatic
+        State: Running
+
+    # ============================================================
     # Fonts (per-user, no admin required)
     # ============================================================
 
