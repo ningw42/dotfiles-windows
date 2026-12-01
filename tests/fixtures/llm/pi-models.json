@@ -25,6 +25,28 @@
             "minimal": null,
             "off": null
           }
+        },
+        {
+          "contextWindow": 1048576,
+          "cost": {
+            "cacheRead": 0.15,
+            "cacheWrite": 0,
+            "input": 3,
+            "output": 15
+          },
+          "id": "gemini-4-neon",
+          "input": [
+            "text",
+            "image"
+          ],
+          "maxTokens": 65536,
+          "name": "Gemini 4 Neon",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "minimal": null,
+            "off": null,
+            "xhigh": "xhigh"
+          }
         }
       ]
     },

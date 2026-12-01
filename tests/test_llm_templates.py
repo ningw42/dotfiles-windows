@@ -28,7 +28,7 @@ class LlmTemplateTests(unittest.TestCase):
         for key, value in base.items():
             self.assertEqual(actual[key], value, key)
         self.assertEqual(actual["defaultProvider"], "magpie-responses")
-        self.assertEqual(len(actual["enabledModels"]), 11)
+        self.assertEqual(len(actual["enabledModels"]), 12)
 
     def test_codex_paths_survive_toml_serialization(self):
         home = "C:/Users/O'Brien $HOME 雪 & ^ %PATH% ! (test)"

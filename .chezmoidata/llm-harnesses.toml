@@ -33,7 +33,7 @@ ids = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
 
 [[llm.harnesses.pi.bindings]]
 endpoint = "magpie.generative-ai"
-ids = ["gemini-4-argon"]
+ids = ["gemini-4-argon", "gemini-4-neon"]
 
 [llm.harnesses.opencode]
 default = { endpoint = "magpie.responses", model = "gpt-6.2-astra" }
@@ -48,4 +48,4 @@ ids = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
 
 [[llm.harnesses.opencode.bindings]]
 endpoint = "magpie.generative-ai"
-ids = ["gemini-4-argon"]
+ids = ["gemini-4-argon", "gemini-4-neon"]

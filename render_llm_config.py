@@ -218,7 +218,7 @@ def _binding(data: dict, binding: object, harness: str) -> dict:
     for key in binding["ids"]:
         levels = set(data["models"][key]["effort"]["levels"])
         if endpoint["contract"] == "google-generative-ai":
-            _require(levels <= {"low", "medium", "high"}, "binding: unsupported Google effort")
+            _require(levels <= {"low", "medium", "high", "xhigh"}, "binding: unsupported Google effort")
         if endpoint["contract"] == "anthropic-messages":
             supported = {"none", "low", "medium", "high", "xhigh", "max"}
             if "thinking_type" in endpoint:

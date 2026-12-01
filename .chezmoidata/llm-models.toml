@@ -15,6 +15,21 @@ cache_write = 0
 input = 2
 output = 10
 
+[llm.models."gemini-4-neon"]
+name = "Gemini 4 Neon"
+context_window = 1048576
+max_output = 65536
+thinking = true
+vision = true
+temperature = false
+effort = { levels = ["low","medium","high","xhigh"], default = "xhigh" }
+
+[llm.models."gemini-4-neon".cost]
+cache_read = 0.15
+cache_write = 0
+input = 3
+output = 15
+
 [llm.models."claude-haiku-5-5"]
 name = "Claude Haiku 5.5"
 context_window = 1000000

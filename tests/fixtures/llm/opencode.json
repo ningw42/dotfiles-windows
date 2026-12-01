@@ -95,6 +95,62 @@
               }
             }
           }
+        },
+        "gemini-4-neon": {
+          "cost": {
+            "cache_read": 0.15,
+            "cache_write": 0,
+            "input": 3,
+            "output": 15
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "name": "Gemini 4 Neon",
+          "options": {
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingLevel": "xhigh"
+            }
+          },
+          "reasoning": true,
+          "temperature": false,
+          "variants": {
+            "low": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "low"
+              }
+            },
+            "medium": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "medium"
+              }
+            },
+            "high": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "high"
+              }
+            },
+            "xhigh": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "xhigh"
+              }
+            }
+          }
         }
       },
       "name": "magpie (Generative AI)",
