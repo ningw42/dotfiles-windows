@@ -663,7 +663,7 @@ properties:
       dependsOn:
         - OpenSSHServerCapability
       directives:
-        description: Allow inbound SSH only from the local subnet on Private networks
+        description: Allow inbound SSH only from the local subnet on Private and Public networks
         securityContext: elevated
       settings:
         Name: OpenSSH-Server-In-TCP
@@ -674,7 +674,7 @@ properties:
         Action: Allow
         Protocol: TCP
         LocalPort: ['22']
-        Profile: [Private]
+        Profile: [Private, Public]
         RemoteAddress: [LocalSubnet]
         Program: '%SystemRoot%\System32\OpenSSH\sshd.exe'
 
