@@ -46,6 +46,13 @@ PowerShell, terminal, editor, and coding-agent configuration to the Windows user
    chezmoi apply
    ```
 
+   A full apply also compares the [SSH server config](.chezmoitemplates/openssh/sshd_config.tmpl)
+   with `%ProgramData%/ssh/sshd_config`. If they differ, review the printed diff
+   and approve the elevation prompt. Only the SSH installer is elevated; it
+   validates the config before replacing it and restarts `sshd` only if running.
+   For `ningw`, the [user-level authorized keys](dot_ssh/private_authorized_keys)
+   authorize administrator SSH logins; other administrators keep the Windows default.
+
 ## Coding agents
 
 Install Claude Code or Codex separately if you use them. Claude Code and Copilot CLI

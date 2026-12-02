@@ -1,0 +1,33 @@
+{{- /* A scratch --destination must never publish to the real machine. */ -}}
+{{- if and (eq .chezmoi.os "windows") (eq .chezmoi.destDir .chezmoi.homeDir) -}}
+param([switch]$Preview)
+$ErrorActionPreference = 'Stop'
+$desired = '{{ includeTemplate "openssh/sshd_config.tmpl" . | replace "\r\n" "\n" | replace "\n" "\r\n" | b64enc }}'
+$sync = {
+{{ include ".chezmoitemplates/openssh/sync-sshd-config.ps1" -}}
+}
+if (-not (& $sync $desired) -or $Preview) { return }
+$identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    & $sync $desired -Install
+    return
+}
+
+# Pass the reviewed code and bytes by value, not as paths in the user's profile.
+# Only this child needs admin rights; use the OS PowerShell with no user profile.
+$command = @"
+`$env:PSModulePath = "`$PSHOME\Modules"
+try { & { $sync } '$desired' -Install; exit 0 }
+catch { [Console]::Error.WriteLine(`$_); if (`$_.Exception.Data['InstallExit']) { exit (`$_.Exception.Data['InstallExit']) }; exit 1 }
+"@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+$system = [Environment]::SystemDirectory
+$child = Start-Process -Verb RunAs -Wait -PassThru -WorkingDirectory $system -FilePath (Join-Path $system 'WindowsPowerShell/v1.0/powershell.exe') -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded"
+switch ($child.ExitCode) {
+    0 { return }
+    2 { throw 'OpenSSH validation failed; the live config and service were not changed.' }
+    3 { throw 'OpenSSH activation failed; the previous configuration was restored.' }
+    4 { throw 'OpenSSH activation and recovery failed. Inspect the sshd service and config/backup in ProgramData/ssh before retrying.' }
+    default { throw "Elevated OpenSSH install failed (exit $($child.ExitCode)). Check the OpenSSH installation and permissions in ProgramData/ssh." }
+}
+{{ end -}}
