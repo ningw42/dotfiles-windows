@@ -678,10 +678,27 @@ properties:
         RemoteAddress: [LocalSubnet]
         Program: '%SystemRoot%\System32\OpenSSH\sshd.exe'
 
+    - resource: PSDscResources/Registry
+      id: OpenSSHServerDefaultShell
+      dependsOn:
+        - OpenSSHServerCapability
+        - WinGetPowerShell
+      directives:
+        description: Use PowerShell 7 as the default SSH login shell
+        securityContext: elevated
+      settings:
+        Key: 'HKLM:\SOFTWARE\OpenSSH'
+        ValueName: DefaultShell
+        ValueType: String
+        ValueData: ['C:\Program Files\PowerShell\7\pwsh.exe']
+        Ensure: Present
+        Force: true
+
     - resource: PSDscResources/Service
       id: OpenSSHServerService
       dependsOn:
         - OpenSSHServerFirewall
+        - OpenSSHServerDefaultShell
       directives:
         description: Start sshd and enable it at boot
         securityContext: elevated
