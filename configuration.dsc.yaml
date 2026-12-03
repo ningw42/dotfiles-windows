@@ -694,11 +694,41 @@ properties:
         Ensure: Present
         Force: true
 
-    - resource: PSDscResources/Service
-      id: OpenSSHServerService
+    # Windows OpenSSH opts sshd into RedirectionGuard (PowerShell/openssh-portable#808):
+    # bit 0x10 in byte 18 of its IFEO MitigationOptions. It blocks user-created
+    # Scoop junctions in SSH sessions. Undo only that opt-in, not other image
+    # or system mitigations. The listener must be relaunched to pick it up.
+    - resource: PSDscResources/Script
+      id: OpenSSHServerJunctionCompatibility
       dependsOn:
         - OpenSSHServerFirewall
         - OpenSSHServerDefaultShell
+      directives:
+        description: Allow SSH sessions to traverse user-created Scoop junctions
+        securityContext: elevated
+      settings:
+        TestScript: |
+          $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sshd.exe'
+          $options = [Microsoft.Win32.Registry]::GetValue($key, 'MitigationOptions', $null)
+          $options -isnot [byte[]] -or $options.Length -le 18 -or ($options[18] -band 0x10) -eq 0
+        SetScript: |
+          $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sshd.exe'
+          $options = [Microsoft.Win32.Registry]::GetValue($key, 'MitigationOptions', $null)
+          if ($options -isnot [byte[]] -or $options.Length -le 18 -or ($options[18] -band 0x10) -eq 0) { return }
+          $options[18] = $options[18] -band 0xEF
+          [Microsoft.Win32.Registry]::SetValue($key, 'MitigationOptions', $options, [Microsoft.Win32.RegistryValueKind]::Binary)
+          if ((Get-Service -Name sshd -ErrorAction Stop).Status -eq 'Running') {
+            Restart-Service -Name sshd -ErrorAction Stop
+          }
+        GetScript: |
+          $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sshd.exe'
+          $options = [Microsoft.Win32.Registry]::GetValue($key, 'MitigationOptions', $null)
+          @{ Result = if ($options -is [byte[]]) { [BitConverter]::ToString($options) } else { 'No binary image policy' } }
+
+    - resource: PSDscResources/Service
+      id: OpenSSHServerService
+      dependsOn:
+        - OpenSSHServerJunctionCompatibility
       directives:
         description: Start sshd and enable it at boot
         securityContext: elevated
