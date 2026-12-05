@@ -75,10 +75,11 @@ _BINARY_STDOUT_FIELDS = _BINARY_COMMON_FIELDS | frozenset(
 NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _HEADER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.S)
-_HEADER_NAMES_RE = re.compile(r"^name:[ \t]*(.*)$", re.M)
-_HEADER_NAME_VALUE_RE = re.compile(r"([\"']?)([a-z0-9-]+)\1[ \t]*(?:#.*)?\r?\Z")
+_HEADER_NAME_VALUE_RE = re.compile(
+    r'\A(?:([a-z0-9-]+)|"([a-z0-9-]+)"|\'([a-z0-9-]+)\')(?:[ \t]+#.*)?[ \t]*\Z'
+)
 _BLOCK_SCALAR_RE = re.compile(
-    r"\A[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*\Z"
+    r"\A[|>](?:[+-](?P<indent_a>[1-9])?|(?P<indent_b>[1-9])[+-]?)?(?:[ \t]+#.*)?[ \t]*\Z"
 )
 _DOUBLE_QUOTED_RE = re.compile(
     r'\A("(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?[ \t]*\Z'
@@ -691,13 +692,83 @@ def _is_plain_yaml_string(value: str) -> bool:
     return True
 
 
+def _collect_indented_continuation(lines: Sequence[str], start: int) -> list[str]:
+    cont_lines: list[str] = []
+    for next_line in lines[start:]:
+        if not next_line.strip():
+            cont_lines.append(next_line)
+        elif next_line[0] in {" ", "\t"}:
+            cont_lines.append(next_line)
+        else:
+            break
+    return cont_lines
+
+
+def _validate_block_scalar_body(
+    cont_lines: Sequence[str], declared_indent: int | None
+) -> bool:
+    nonblank = [ln for ln in cont_lines if ln.strip()]
+    if not nonblank:
+        return False
+
+    def leading_spaces(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    if declared_indent is not None:
+        block_indent = declared_indent
+    else:
+        first_indent = leading_spaces(nonblank[0])
+        if first_indent < 1:
+            return False
+        block_indent = first_indent
+
+    seen_content = False
+    in_trailing_comments = False
+    for ln in cont_lines:
+        if not ln.strip():
+            if not seen_content and ("\t" in ln or leading_spaces(ln) > block_indent):
+                return False
+            continue
+        spaces = leading_spaces(ln)
+        if spaces < block_indent:
+            if ln[spaces:].startswith("#"):
+                in_trailing_comments = True
+                continue
+            return False
+        if in_trailing_comments:
+            if not ln[spaces:].startswith("#"):
+                return False
+            continue
+        seen_content = True
+    return seen_content
+
+
+def _extract_header_name(header_text: str, label: str) -> str:
+    lines = header_text.splitlines()
+    matches = [index for index, line in enumerate(lines) if line.startswith("name:")]
+    if len(matches) != 1:
+        raise _error(f"skill marker {label} must declare exactly one top-level name")
+    index = matches[0]
+    raw_after = lines[index][len("name:") :]
+    if not raw_after or raw_after[0] not in {" ", "\t"}:
+        raise _error(f"skill marker {label} has an unsupported name declaration")
+    cont_lines = _collect_indented_continuation(lines, index + 1)
+    if any(ln.strip() and not ln.lstrip().startswith("#") for ln in cont_lines):
+        raise _error(f"skill marker {label} has an unsupported name declaration")
+    match = _HEADER_NAME_VALUE_RE.fullmatch(raw_after.strip())
+    if match is None:
+        raise _error(f"skill marker {label} has an unsupported name declaration")
+    raw_name = match[1] or match[2] or match[3]
+    return _validate_name(raw_name, f"skill name in {label}")
+
+
 def _has_nonempty_description(header_text: str) -> bool:
     """Validate a consciously supported subset of YAML string scalars for description.
 
     Accepted forms (all others fail closed):
     1. Single-line double-quoted JSON-compatible string (`"..."` [+ `# comment`]).
     2. Single-line single-quoted YAML string (`'...'` [+ `# comment`]).
-    3. Space-indented block scalar (`|` / `>` with optional chomp/indent indicator).
+    3. Space-indented block scalar (`|` / `>` with enforced declared or first-line indent).
     4. Single-line plain unquoted string (no `: ` mapping colon, no YAML null/bool/num).
     """
     lines = header_text.splitlines()
@@ -710,22 +781,18 @@ def _has_nonempty_description(header_text: str) -> bool:
         return False
     value = raw_after.strip()
 
-    cont_lines: list[str] = []
-    for next_line in lines[index + 1 :]:
-        if not next_line.strip():
-            cont_lines.append(next_line)
-        elif next_line[0] in {" ", "\t"}:
-            cont_lines.append(next_line)
-        else:
-            break
+    cont_lines = _collect_indented_continuation(lines, index + 1)
     nonblank_cont = [ln for ln in cont_lines if ln.strip()]
     has_noncomment_cont = any(not ln.lstrip().startswith("#") for ln in nonblank_cont)
 
     if not value or value.startswith("#"):
         return False
 
-    if _BLOCK_SCALAR_RE.fullmatch(value):
-        return bool(nonblank_cont) and all(ln.startswith(" ") for ln in nonblank_cont)
+    block_match = _BLOCK_SCALAR_RE.fullmatch(value)
+    if block_match is not None:
+        declared_raw = block_match.group("indent_a") or block_match.group("indent_b")
+        declared_indent = int(declared_raw) if declared_raw else None
+        return _validate_block_scalar_body(cont_lines, declared_indent)
 
     if value.startswith('"'):
         dq = _DOUBLE_QUOTED_RE.fullmatch(value)
@@ -759,13 +826,7 @@ def _validate_skill_marker(data: bytes, label: str) -> str:
     header = _HEADER_RE.match(text)
     if header is None:
         raise _error(f"skill marker {label} is missing bounded frontmatter")
-    names = _HEADER_NAMES_RE.findall(header[1])
-    if len(names) != 1:
-        raise _error(f"skill marker {label} must declare exactly one top-level name")
-    match = _HEADER_NAME_VALUE_RE.fullmatch(names[0])
-    if match is None:
-        raise _error(f"skill marker {label} has an unsupported name declaration")
-    skill_name = _validate_name(match[2], f"skill name in {label}")
+    skill_name = _extract_header_name(header[1], label)
     if not _has_nonempty_description(header[1]):
         raise _error(f"skill marker {label} must declare a nonempty description")
     return skill_name

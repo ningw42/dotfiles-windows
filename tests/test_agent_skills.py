@@ -633,10 +633,14 @@ class BinaryStdoutPublicationTests(PublisherCase):
         self.publish(catalog, runner=runner)
         self.assertEqual(runner.stdout_calls[1][1], ("docs", "--emit-skill"))
 
-        # Native mode rejects missing frontmatter, wrong name, malformed/null/unterminated/duplicate/bad-escape/unquoted-colon descriptions.
+        # Native mode rejects malformed name headers and malformed/null/unterminated/duplicate/bad-block descriptions.
         for bad in (
             b"# plain markdown without frontmatter\n",
             skill_bytes("wrong-name", description="mismatch"),
+            b"---\nname:tool\ndescription: missing separator\n---\nbody\n",
+            b"---\nname: tool#suffix\ndescription: bad comment sep\n---\nbody\n",
+            b'---\nname: "tool"#suffix\ndescription: bad quoted comment sep\n---\nbody\n',
+            b"---\nname: tool\n  extra\ndescription: bad continuation\n---\nbody\n",
             b"---\nname: tool\ndescription:   \n---\nbody\n",
             b'---\nname: tool\ndescription: ""\n---\nbody\n',
             b"---\nname: tool\ndescription: ''\n---\nbody\n",
@@ -649,6 +653,10 @@ class BinaryStdoutPublicationTests(PublisherCase):
             b"---\nname: tool\ndescription: trailing:\n---\nbody\n",
             b"---\nname: tool\ndescription: # comment only\n---\nbody\n",
             b"---\nname: tool\ndescription: |\n---\nbody\n",
+            b"---\nname: tool\ndescription: |4\n  only two spaces\n---\nbody\n",
+            b"---\nname: tool\ndescription: >\n    four spaces\n  two spaces dedent\n---\nbody\n",
+            b"---\nname: tool\ndescription: |\n\ttab indented\n---\nbody\n",
+            b"---\nname: tool\ndescription: |\n    line one\n  # comment ends block\n    resumed text\n---\nbody\n",
             b"---\nname: tool\ndescription: null\n---\nbody\n",
             b"---\nname: tool\ndescription: ~\n---\nbody\n",
             b"---\nname: tool\ndescription: Null\n---\nbody\n",
@@ -663,7 +671,7 @@ class BinaryStdoutPublicationTests(PublisherCase):
             b"---\nname: tool\ndescription: |invalid\n  text\n---\nbody\n",
             b"---\nname: tool\ndescription: first valid\ndescription: second duplicate\n---\nbody\n",
         ):
-            with self.subTest(bad=bad[:50]):
+            with self.subTest(bad=bad[:60]):
                 bad_runner = FakeRunner(stdout_map={"tool.exe": bad})
                 before = managed_snapshot(self.home)
                 for dry_run in (True, False):
@@ -671,13 +679,14 @@ class BinaryStdoutPublicationTests(PublisherCase):
                         self.publish(catalog, dry_run=dry_run, runner=bad_runner)
                 self.assertEqual(managed_snapshot(self.home), before)
 
-        # Valid quoted descriptions with colons and multiline YAML block scalars are accepted.
+        # Valid name separators/quotes/comments, quoted colons, and properly indented block scalars are accepted.
         for valid_desc in (
-            b'---\nname: tool\ndescription: "Render: a diagram"\n---\nbody\n',
-            b"---\nname: tool\ndescription: 'Render: a diagram'\n---\nbody\n",
-            b"---\nname: tool\ndescription: >\n  Multiline description text.\n---\nbody\n",
+            b'---\nname: tool # valid comment\ndescription: "Render: a diagram" # ok\n---\nbody\n',
+            b"---\nname: \"tool\"\ndescription: 'Render: a diagram'\n---\nbody\n",
+            b"---\nname: 'tool'\ndescription: |4\n    Four spaces.\n      Six spaces.\n---\nbody\n",
+            b"---\nname: tool\ndescription: >\n  Line one.\n\n  Line two.\n---\nbody\n",
         ):
-            with self.subTest(valid=valid_desc[:50]):
+            with self.subTest(valid=valid_desc[:60]):
                 self.publish(catalog, runner=FakeRunner(stdout_map={"tool.exe": valid_desc}))
                 self.assertEqual((target / "SKILL.md").read_bytes(), valid_desc)
 
