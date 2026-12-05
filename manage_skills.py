@@ -47,13 +47,23 @@ TARGET_ROOTS: Mapping[str, str] = MappingProxyType(
 )
 DEFAULT_TARGETS: tuple[str, ...] = ("agents", "claude")
 MOSHI_ALLOWED_TARGETS: frozenset[str] = frozenset({"claude", "codex"})
-_MOSHI_INSPECTED_SKILL_ROOTS: tuple[str, ...] = (
-    ".agents/skills",
-    ".claude/skills",
-    ".codex/skills",
-    ".copilot/skills",
-    ".config/opencode/skills",
-    ".pi/agent/skills",
+_MOSHI_AGENT_ROOTS: tuple[str, ...] = (
+    ".agents",
+    ".claude",
+    ".codex",
+    ".copilot",
+    ".config/opencode",
+    ".pi",
+)
+_MOSHI_SKILL_ROOTS: frozenset[str] = frozenset(
+    {
+        ".agents/skills",
+        ".claude/skills",
+        ".codex/skills",
+        ".copilot/skills",
+        ".config/opencode/skills",
+        ".pi/agent/skills",
+    }
 )
 _ALLOWED_EXE_ENV_VARS: frozenset[str] = frozenset({"LOCALAPPDATA", "APPDATA"})
 _ENV_PREFIX_RE = re.compile(r"\A\{([A-Za-z0-9_]+)\}/(.+)\Z")
@@ -70,6 +80,10 @@ _HEADER_NAME_VALUE_RE = re.compile(r"([\"']?)([a-z0-9-]+)\1[ \t]*(?:#.*)?\r?\Z")
 _BLOCK_SCALAR_RE = re.compile(r"\A[|>][+-]?[1-9]?[ \t]*(?:#.*)?\Z")
 _DOUBLE_QUOTED_RE = re.compile(r'\A"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?\Z')
 _SINGLE_QUOTED_RE = re.compile(r"\A'((?:[^']|'')*)'[ \t]*(?:#.*)?\Z")
+_YAML_NUMBER_RE = re.compile(r"\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
+_YAML_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+[ \t]*:")
+_YAML_NONSTRING_PLAIN = frozenset({"null", "~", "true", "false"})
+_YAML_UNSUPPORTED_LEAD = frozenset("[{!&*%@`|>?,-")
 
 _WINDOWS_INVALID = frozenset('<>:"\\|?*')
 _WINDOWS_DEVICES = frozenset(
@@ -101,23 +115,24 @@ _MATT_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "grill-with-docs": ("grilling", "domain-modeling"),
     "tdd": ("codebase-design",),
     "implement": ("code-review", "tdd"),
+    "implement-spec": ("code-review", "tdd", "setup-matt-pocock-skills"),
     "improve-codebase-architecture": (
         "codebase-design",
         "grilling",
         "domain-modeling",
     ),
+    "retro": ("writing-for-agents",),
     "wayfinder": (
-        "codebase-design",
         "grilling",
         "domain-modeling",
         "research",
         "prototype",
-        "wizard",
+        "setup-matt-pocock-skills",
     ),
     "code-review": ("setup-matt-pocock-skills",),
     "to-spec": ("setup-matt-pocock-skills",),
     "to-tickets": ("setup-matt-pocock-skills",),
-    "triage": ("setup-matt-pocock-skills",),
+    "triage": ("grilling", "domain-modeling", "setup-matt-pocock-skills"),
 }
 
 
@@ -151,18 +166,7 @@ class BinaryRunner(Protocol):
 class LocalBinaryRunner:
     """Default production runner invoking local executables directly."""
 
-    def __init__(
-        self,
-        *,
-        moshi_generator_path: Path | None = None,
-        timeout: float = 60.0,
-    ) -> None:
-        self._moshi_generator_path = moshi_generator_path or (
-            Path(__file__).resolve().parent
-            / ".chezmoitemplates"
-            / "moshi"
-            / "generate_hooks.py"
-        )
+    def __init__(self, *, timeout: float = 60.0) -> None:
         self._timeout = timeout
 
     def run_stdout(self, executable: Path, args: Sequence[str]) -> bytes:
@@ -191,7 +195,12 @@ class LocalBinaryRunner:
     def run_moshi_install(
         self, executable: Path, stage: Path, targets: Sequence[str]
     ) -> None:
-        generator_path = _absolute_path(self._moshi_generator_path)
+        generator_path = _absolute_path(
+            Path(__file__).resolve().parent
+            / ".chezmoitemplates"
+            / "moshi"
+            / "generate_hooks.py"
+        )
         _assert_safe_existing_ancestors(
             generator_path, "moshi hook generator", require_leaf=True
         )
@@ -237,6 +246,12 @@ class Candidate:
     links: dict[str, dict[str, str]]
     digest: str
 
+    @property
+    def skill_names(self) -> tuple[str, ...]:
+        return tuple(
+            sorted({name for mapping in self.links.values() for name in mapping})
+        )
+
 
 @dataclass(frozen=True)
 class Report:
@@ -254,6 +269,7 @@ class _LinkKey(NamedTuple):
 
 @dataclass(frozen=True)
 class _BinaryContext:
+    home: Path
     user_home: Path
     env: Mapping[str, str]
     runner: BinaryRunner
@@ -648,41 +664,77 @@ def _validate_targets(
     return targets
 
 
-def _has_indented_body(lines: Sequence[str], start: int) -> bool:
-    for line in lines[start:]:
-        if not line.strip():
-            continue
-        return line[0] in {" ", "\t"}
-    return False
+def _is_plain_yaml_string(value: str) -> bool:
+    if not value or value[0] in _YAML_UNSUPPORTED_LEAD:
+        return False
+    unquoted = re.sub(r"[ \t]+#.*\Z", "", value).strip()
+    if not unquoted:
+        return False
+    if unquoted.casefold() in _YAML_NONSTRING_PLAIN:
+        return False
+    if _YAML_NUMBER_RE.fullmatch(unquoted):
+        return False
+    return True
 
 
 def _has_nonempty_description(header_text: str) -> bool:
     lines = header_text.splitlines()
-    found = False
-    for index, line in enumerate(lines):
-        if not line.startswith("description:"):
-            continue
-        if found:
+    matches = [index for index, line in enumerate(lines) if line.startswith("description:")]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    raw_after = lines[index][len("description:") :]
+    if raw_after and raw_after[0] not in {" ", "\t"}:
+        return False
+    value = raw_after.strip()
+
+    cont_lines: list[str] = []
+    for next_line in lines[index + 1 :]:
+        if not next_line.strip():
+            cont_lines.append(next_line)
+        elif next_line[0] in {" ", "\t"}:
+            cont_lines.append(next_line)
+        else:
+            break
+    nonblank_cont = [ln.strip() for ln in cont_lines if ln.strip()]
+
+    if not value:
+        if not nonblank_cont:
             return False
-        found = True
-        value = line[len("description:") :].strip()
-        if not value:
-            return _has_indented_body(lines, index + 1)
-        if value.startswith("#"):
+        first = nonblank_cont[0]
+        if first.startswith("#") or first == "-" or first.startswith("- "):
             return False
-        if _BLOCK_SCALAR_RE.fullmatch(value):
-            return _has_indented_body(lines, index + 1)
+        if _YAML_KEY_RE.match(first):
+            return False
+        if len(nonblank_cont) == 1:
+            return _is_plain_yaml_string(first)
+        return first[0] not in _YAML_UNSUPPORTED_LEAD
+
+    if value.startswith("#"):
+        return False
+
+    if _BLOCK_SCALAR_RE.fullmatch(value):
+        return bool(nonblank_cont)
+
+    if value.startswith('"'):
         dq = _DOUBLE_QUOTED_RE.fullmatch(value)
-        if dq is not None:
-            return bool(dq.group(1).strip())
+        if dq is None or any(not ln.startswith("#") for ln in nonblank_cont):
+            return False
+        return bool(dq.group(1).strip())
+
+    if value.startswith("'"):
         sq = _SINGLE_QUOTED_RE.fullmatch(value)
-        if sq is not None:
-            return bool(sq.group(1).strip())
-        if value[0] in {'"', "'"}:
-            return bool(value[1:].strip()) or _has_indented_body(lines, index + 1)
-        unquoted = re.sub(r"[ \t]+#.*\Z", "", value).strip()
-        return bool(unquoted)
-    return False
+        if sq is None or any(not ln.startswith("#") for ln in nonblank_cont):
+            return False
+        return bool(sq.group(1).strip())
+
+    if nonblank_cont and any(
+        ln == "-" or ln.startswith("- ") or _YAML_KEY_RE.match(ln)
+        for ln in nonblank_cont
+        if not ln.startswith("#")
+    ):
+        return False
+    return _is_plain_yaml_string(value)
 
 
 def _validate_skill_marker(data: bytes, label: str) -> str:
@@ -1035,16 +1087,8 @@ def _validate_archive_requires(
     if not isinstance(value, Mapping):
         raise _error(f"archive source {source_id!r} requires must be a mapping")
     rules: dict[str, tuple[str, ...]] = {}
-    seen_folded: dict[str, str] = {}
     for skill, deps in value.items():
         skill_name = _validate_name(skill, f"archive {source_id!r} requires skill")
-        folded = skill_name.casefold()
-        if folded in seen_folded:
-            raise _error(
-                f"archive {source_id!r} requires has colliding skill names: "
-                f"{seen_folded[folded]!r}, {skill_name!r}"
-            )
-        seen_folded[folded] = skill_name
         if not isinstance(deps, list):
             raise _error(
                 f"archive {source_id!r} requires[{skill_name!r}] must be a list of skill names"
@@ -1255,6 +1299,71 @@ def _load_catalog(
     return archives, binaries
 
 
+def _path_is_within(path: Path, anchor: Path) -> bool:
+    norm_path = _link_compare_value(str(path))
+    norm_anchor = _link_compare_value(str(anchor))
+    sep = "\\" if os.name == "nt" else "/"
+    trimmed_path = norm_path.rstrip(sep) or norm_path
+    trimmed_anchor = norm_anchor.rstrip(sep) or norm_anchor
+    if trimmed_path == trimmed_anchor:
+        return True
+    prefix = trimmed_anchor if trimmed_anchor.endswith(sep) else trimmed_anchor + sep
+    return trimmed_path.startswith(prefix)
+
+
+def _create_outside_home_scratch(
+    home: Path, env: Mapping[str, str], prefix: str
+) -> tempfile.TemporaryDirectory[str]:
+    home_abs = _absolute_path(home)
+    home_resolved = Path(os.path.realpath(home_abs, strict=True))
+
+    def env_val(key: str) -> str:
+        if key in env:
+            return env[key]
+        return os.environ.get(key, "")
+
+    raw_candidates: list[str] = [env_val("TMPDIR"), env_val("TEMP"), env_val("TMP")]
+    if os.name == "nt":
+        for sys_var in ("SystemRoot", "WINDIR"):
+            sys_root = env_val(sys_var)
+            if sys_root:
+                raw_candidates.append(str(_absolute_path(sys_root) / "Temp"))
+        for fallback_var in ("PUBLIC", "ProgramData"):
+            val = env_val(fallback_var)
+            if val:
+                raw_candidates.append(val)
+    else:
+        raw_candidates.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        if not raw or not _is_absolute_path(raw):
+            continue
+        cand_abs = _absolute_path(raw)
+        key = _link_compare_value(str(cand_abs))
+        if key in seen:
+            continue
+        seen.add(key)
+        # Never probe or touch any candidate inside the destination home.
+        if _path_is_within(cand_abs, home_abs):
+            continue
+        try:
+            cand_resolved = Path(os.path.realpath(cand_abs, strict=True))
+        except OSError:
+            continue
+        if not cand_resolved.is_dir():
+            continue
+        if _path_is_within(cand_resolved, home_resolved):
+            continue
+        try:
+            return tempfile.TemporaryDirectory(prefix=prefix, dir=cand_abs)
+        except OSError:
+            continue
+    raise _error(
+        f"cannot find a writable scratch directory outside destination home {home_abs}"
+    )
+
+
 def _resolve_binary_executable(
     source_id: str,
     executable: Any,
@@ -1294,17 +1403,17 @@ def _resolve_binary_executable(
             raise _error(
                 f"environment variable {var_name} must be an absolute path for binary {source_id!r}"
             )
-        exe_path = _absolute_path(base_value).joinpath(*relative.split("/"))
+        anchor = _absolute_path(base_value)
     else:
         if "{" in executable or "}" in executable:
             raise _error(f"{label} may not contain variable placeholders outside the prefix")
         _validate_literal_path(executable, label, allow_dot=False)
-        exe_path = context.user_home.joinpath(*executable.split("/"))
+        anchor = context.user_home
+        relative = executable
 
-    # Follow junctions (such as Scoop's version 'current' junction) on input
-    # executable resolution while requiring a real regular file leaf.
+    exe_path = anchor.joinpath(*relative.split("/"))
     try:
-        st = os.stat(exe_path)
+        resolved_anchor = Path(os.path.realpath(anchor, strict=True))
     except FileNotFoundError:
         if required:
             raise _error(
@@ -1313,8 +1422,43 @@ def _resolve_binary_executable(
             ) from None
         return None
     except OSError as exc:
-        raise _error(f"cannot inspect {label} {exe_path}: {exc}") from exc
+        raise _error(f"cannot inspect anchor for {label} {anchor}: {exc}") from exc
+    if not resolved_anchor.is_dir():
+        raise _error(f"anchor for {label} is not a directory: {anchor}")
 
+    # Allow in-anchor junctions/symlinks (such as Scoop's 'current' version
+    # junction) while rejecting any parent or leaf that resolves outside anchor.
+    current = anchor
+    for part in relative.split("/"):
+        current = current / part
+        try:
+            os.lstat(current)
+        except FileNotFoundError:
+            if required:
+                raise _error(
+                    f"required binary {source_id!r} is missing at {exe_path}; "
+                    "provision it first (for example, run 'winget configure -f configuration.dsc.yaml')"
+                ) from None
+            return None
+        except OSError as exc:
+            raise _error(f"cannot inspect {label} {current}: {exc}") from exc
+        try:
+            resolved_current = Path(os.path.realpath(current, strict=True))
+        except FileNotFoundError as exc:
+            raise _error(
+                f"{label} traverses a broken symlink or junction: {current}"
+            ) from exc
+        except OSError as exc:
+            raise _error(f"cannot resolve {label} {current}: {exc}") from exc
+        if not _path_is_within(resolved_current, resolved_anchor):
+            raise _error(
+                f"{label} escapes its anchor {anchor}: {current} resolves to {resolved_current}"
+            )
+
+    try:
+        st = os.stat(exe_path)
+    except OSError as exc:
+        raise _error(f"cannot inspect {label} {exe_path}: {exc}") from exc
     if not stat.S_ISREG(st.st_mode):
         raise _error(f"{label} is not a regular file: {exe_path}")
     return exe_path
@@ -1369,48 +1513,96 @@ def _build_moshi_binary_candidate(
     source_id: str,
     exe_path: Path,
     targets: tuple[str, ...],
-    runner: BinaryRunner,
+    context: _BinaryContext,
 ) -> Candidate:
-    with tempfile.TemporaryDirectory(prefix="chezmoi-moshi-skill-") as tmp_dir:
+    with _create_outside_home_scratch(
+        context.home, context.env, "chezmoi-moshi-skill-"
+    ) as tmp_dir:
         stage = _absolute_path(tmp_dir)
-        runner.run_moshi_install(exe_path, stage, targets)
-
-        found_files: dict[str, PublishedFile] = {}
-        found_dirs: set[str] = set()
-        for rel_root in _MOSHI_INSPECTED_SKILL_ROOTS:
-            if not _strict_output_chain(stage, rel_root, f"moshi stage {rel_root}"):
-                continue
-            root_path = stage.joinpath(*rel_root.split("/"))
-            scanned = _scan_tree(root_path, f"moshi stage {rel_root}")
-            for name, selected in scanned.items():
-                found_files[f"{rel_root}/{name}"] = selected
-            for dirpath, dirnames, _ in os.walk(root_path):
-                for dirname in dirnames:
-                    full = Path(dirpath) / dirname
-                    rel = full.relative_to(stage).as_posix()
-                    found_dirs.add(rel)
+        context.runner.run_moshi_install(exe_path, stage, targets)
 
         expected_files = {
             f"{TARGET_ROOTS[target]}/{source_id}/SKILL.md": target for target in targets
         }
-        expected_dirs = {f"{TARGET_ROOTS[target]}/{source_id}" for target in targets}
-        if set(found_files) != set(expected_files) or found_dirs != expected_dirs:
-            missing = sorted(set(expected_files) - set(found_files))
-            unexpected = sorted(
-                (set(found_files) - set(expected_files))
-                | (found_dirs - expected_dirs)
-            )
+        expected_skill_dirs = {
+            f"{TARGET_ROOTS[target]}/{source_id}" for target in targets
+        }
+        expected_skill_roots = {TARGET_ROOTS[target] for target in targets}
+
+        found_expected: dict[str, bytes] = {}
+        found_skill_dirs: set[str] = set()
+        unexpected: set[str] = set()
+
+        def inspect_dir(directory: Path, prefix: str, *, in_skill_root: bool) -> None:
+            try:
+                with os.scandir(directory) as iterator:
+                    entries = sorted(iterator, key=lambda item: item.name)
+            except OSError as exc:
+                raise _error(f"cannot scan moshi stage directory {directory}: {exc}") from exc
+            if in_skill_root and not entries and prefix not in expected_skill_roots:
+                unexpected.add(prefix)
+            for entry in entries:
+                relative = f"{prefix}/{entry.name}"
+                entry_path = Path(entry.path)
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise _error(
+                        f"cannot inspect moshi stage entry {entry_path}: {exc}"
+                    ) from exc
+                _reject_reparse(entry_path, entry_stat, f"moshi stage {relative}")
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    if in_skill_root:
+                        found_skill_dirs.add(relative)
+                        inspect_dir(entry_path, relative, in_skill_root=True)
+                    elif relative in _MOSHI_SKILL_ROOTS:
+                        inspect_dir(entry_path, relative, in_skill_root=True)
+                    elif entry.name.casefold() == "skills":
+                        unexpected.add(relative)
+                        inspect_dir(entry_path, relative, in_skill_root=False)
+                    else:
+                        inspect_dir(entry_path, relative, in_skill_root=False)
+                elif stat.S_ISREG(entry_stat.st_mode):
+                    if relative in expected_files:
+                        try:
+                            found_expected[relative] = entry_path.read_bytes()
+                        except OSError as exc:
+                            raise _error(
+                                f"cannot read moshi skill {entry_path}: {exc}"
+                            ) from exc
+                    elif in_skill_root or entry.name.casefold() == "skill.md":
+                        unexpected.add(relative)
+                else:
+                    raise _error(f"moshi stage contains a nonregular file: {entry_path}")
+
+        for agent_root in _MOSHI_AGENT_ROOTS:
+            if not _strict_output_chain(stage, agent_root, f"moshi stage {agent_root}"):
+                continue
+            root_path = stage.joinpath(*agent_root.split("/"))
+            root_stat = os.lstat(root_path)
+            _reject_reparse(root_path, root_stat, f"moshi stage {agent_root}")
+            if not stat.S_ISDIR(root_stat.st_mode):
+                raise _error(f"moshi stage {agent_root} is not a directory: {root_path}")
+            inspect_dir(root_path, agent_root, in_skill_root=False)
+
+        if (
+            set(found_expected) != set(expected_files)
+            or found_skill_dirs != expected_skill_dirs
+            or unexpected
+        ):
+            missing = sorted(set(expected_files) - set(found_expected))
+            extra = sorted(unexpected | (found_skill_dirs - expected_skill_dirs))
             raise _error(
                 f"Moshi skill inventory drift for {source_id!r}: "
-                f"missing={missing!r}, unexpected={unexpected!r}"
+                f"missing={missing!r}, unexpected={extra!r}"
             )
 
         files: dict[str, PublishedFile] = {}
         links: dict[str, dict[str, str]] = {}
         for rel_path, target in sorted(expected_files.items()):
-            selected = found_files[rel_path]
+            data = found_expected[rel_path]
             declared = _validate_skill_marker(
-                selected.data, f"Moshi {target} skill {rel_path!r}"
+                data, f"Moshi {target} skill {rel_path!r}"
             )
             if declared != source_id:
                 raise _error(
@@ -1418,7 +1610,7 @@ def _build_moshi_binary_candidate(
                     f"expected {source_id!r}"
                 )
             dest_root = f"targets/{target}/{source_id}"
-            files[f"{dest_root}/SKILL.md"] = PublishedFile(selected.data, False)
+            files[f"{dest_root}/SKILL.md"] = PublishedFile(data, False)
             links[target] = {source_id: dest_root}
         return Candidate(
             files=dict(sorted(files.items())),
@@ -1503,7 +1695,7 @@ def _build_moshi_binary_source(
     )
     if exe_path is None:
         return None
-    return _build_moshi_binary_candidate(source_id, exe_path, targets, context.runner)
+    return _build_moshi_binary_candidate(source_id, exe_path, targets, context)
 
 
 _BINARY_MODES: Mapping[str, tuple[frozenset[str], frozenset[str] | None, Any]] = {
@@ -1607,8 +1799,7 @@ def _build_candidates(
 
     discovered: dict[str, tuple[str, str]] = {}
     for source_id, candidate in sorted(candidates.items()):
-        source_skills = sorted({name for mapping in candidate.links.values() for name in mapping})
-        for skill_name in source_skills:
+        for skill_name in candidate.skill_names:
             folded = skill_name.casefold()
             if folded in reserved:
                 raise _error(
@@ -1642,15 +1833,10 @@ def _parse_receipt(data: bytes) -> _Receipt:
     if not isinstance(value["sources"], dict):
         raise _error("ownership receipt sources must be an object")
 
-    source_names: dict[str, str] = {}
     global_skills: dict[str, tuple[str, str]] = {}
     sources: dict[str, _ReceiptSource] = {}
     for source_id, source_value in value["sources"].items():
         _validate_name(source_id, "receipt source ID")
-        folded_source = source_id.casefold()
-        if folded_source in source_names:
-            raise _error("receipt source IDs collide case-insensitively")
-        source_names[folded_source] = source_id
         if not isinstance(source_value, dict) or set(source_value) != {"digest", "links"}:
             raise _error(
                 f"receipt source {source_id!r} must contain exactly digest and links"
@@ -1663,22 +1849,15 @@ def _parse_receipt(data: bytes) -> _Receipt:
             raise _error(f"receipt source {source_id!r} links must be a nonempty object")
         _validate_targets(list(links_value), f"receipt source {source_id!r}")
         links: dict[str, dict[str, str]] = {}
-        source_skill_folded: set[str] = set()
+        source_skills: set[str] = set()
         for target_alias, target_skills in links_value.items():
             if not isinstance(target_skills, dict) or not target_skills:
                 raise _error(
                     f"receipt source {source_id!r} target {target_alias!r} links must be a nonempty object"
                 )
             parsed_target: dict[str, str] = {}
-            local_folded: set[str] = set()
             for skill_name, relative in target_skills.items():
                 _validate_name(skill_name, "receipt skill name")
-                folded_skill = skill_name.casefold()
-                if folded_skill in local_folded:
-                    raise _error(
-                        f"receipt source {source_id!r} target {target_alias!r} has colliding skill names"
-                    )
-                local_folded.add(folded_skill)
                 relative_path = _validate_literal_path(
                     relative,
                     f"receipt path for skill {skill_name!r}",
@@ -1689,15 +1868,15 @@ def _parse_receipt(data: bytes) -> _Receipt:
                         f"receipt path {relative_path!r} basename does not match skill {skill_name!r}"
                     )
                 parsed_target[skill_name] = relative_path
-                source_skill_folded.add(folded_skill)
+                source_skills.add(skill_name)
             links[target_alias] = dict(sorted(parsed_target.items()))
-        for folded_skill in source_skill_folded:
-            if folded_skill in global_skills:
-                prev_source, prev_name = global_skills[folded_skill]
+        for skill_name in source_skills:
+            if skill_name in global_skills:
+                prev_source, prev_name = global_skills[skill_name]
                 raise _error(
                     f"receipt has duplicate skill {prev_name!r} in {prev_source!r} and {source_id!r}"
                 )
-            global_skills[folded_skill] = (source_id, folded_skill)
+            global_skills[skill_name] = (source_id, skill_name)
         sources[source_id] = _ReceiptSource(digest, dict(sorted(links.items())))
     return _Receipt(dict(sorted(sources.items())))
 
@@ -1734,6 +1913,8 @@ def _scan_tree(path: Path, label: str) -> dict[str, PublishedFile]:
                 entries = sorted(iterator, key=lambda item: item.name)
         except OSError as exc:
             raise _error(f"cannot scan {label} directory {directory}: {exc}") from exc
+        if not entries:
+            raise _error(f"{label} contains an unexpected empty directory: {directory}")
         for entry in entries:
             relative = entry.name if not prefix else f"{prefix}/{entry.name}"
             try:
@@ -1878,8 +2059,7 @@ def _build_report(
     source_skills: dict[str, tuple[str, ...]] = {}
     target_skills: dict[str, set[str]] = {}
     for source_id, candidate in sorted(candidates.items()):
-        names = sorted({name for mapping in candidate.links.values() for name in mapping})
-        source_skills[source_id] = tuple(names)
+        source_skills[source_id] = candidate.skill_names
         for target_alias, mapping in candidate.links.items():
             target_skills.setdefault(target_alias, set()).update(mapping)
     return Report(
@@ -1893,16 +2073,96 @@ def _build_report(
     )
 
 
+def _inspect_existing_lock(home: Path) -> None:
+    store_root = home.joinpath(*STORE_REL.split("/"))
+    if not os.path.lexists(store_root):
+        return
+    lock_name = Path(LOCK_REL).name
+    slot = _strict_slot(store_root, lock_name, "publisher lock")
+    if slot is None:
+        return
+    st = os.lstat(slot)
+    _reject_reparse(slot, st, "publisher lock")
+    if not stat.S_ISREG(st.st_mode):
+        raise _error(f"publisher lock is not a regular file: {slot}")
+    try:
+        data = slot.read_bytes()
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) in {32, 33}:
+            raise _error("another skill publisher holds the writer lock") from exc
+        raise _error(f"cannot inspect publisher lock {slot}: {exc}") from exc
+    if data != LOCK_MARKER:
+        raise _error(f"publisher lock has a foreign or incomplete marker: {slot}")
+
+
+def _inspect_owned_slots(
+    home: Path,
+    old_sources: Mapping[str, _ReceiptSource],
+    candidates: Mapping[str, Candidate],
+    old_links: Mapping[_LinkKey, Path],
+    new_links: Mapping[_LinkKey, Path],
+    *,
+    during_publication: bool,
+) -> tuple[dict[str, bool], dict[_LinkKey, bool]]:
+    sources_root = home.joinpath(*SOURCES_REL.split("/"))
+    all_sources = sorted(set(old_sources) | set(candidates))
+    view_present: dict[str, bool] = {}
+    for source_id in all_sources:
+        slot = _strict_slot(sources_root, source_id, f"publication {source_id!r}")
+        present = slot is not None
+        view_present[source_id] = present
+        old_source = old_sources.get(source_id)
+        if old_source is None:
+            if present:
+                if during_publication:
+                    raise _error(
+                        f"unowned publication {source_id!r} appeared during publication"
+                    )
+                raise _error(
+                    f"unowned publication destination already exists: {sources_root / source_id}"
+                )
+            continue
+        if present:
+            digest = _current_tree_digest(slot, f"owned publication {source_id!r}")
+            if digest != old_source.digest:
+                if during_publication:
+                    raise _error(
+                        f"owned publication {source_id!r} changed during publication"
+                    )
+                raise _error(f"owned publication {source_id!r} does not match its receipt")
+
+    all_link_keys = sorted(set(old_links) | set(new_links))
+    link_present: dict[_LinkKey, bool] = {}
+    for key in all_link_keys:
+        target_root = _target_root_path(home, key.target)
+        label = f"{key.target} skill {key.skill!r}"
+        slot = _strict_slot(target_root, key.skill, label)
+        present = slot is not None
+        link_present[key] = present
+        old_link = old_links.get(key)
+        if present:
+            if old_link is None:
+                if during_publication:
+                    raise _error(f"unowned {label} appeared during publication")
+                raise _error(f"unowned {label} entry already exists: {slot}")
+            _require_expected_link(slot, old_link, label)
+    return view_present, link_present
+
+
 def _preflight(
     home: Path,
     candidates: dict[str, Candidate],
     skipped: tuple[str, ...],
     receipt_bytes: bytes,
+    *,
+    inspect_lock: bool,
 ) -> _Plan:
     _validate_output_parents(home, ())
     store_root = home.joinpath(*STORE_REL.split("/"))
-    sources_root = home.joinpath(*SOURCES_REL.split("/"))
     work_path = home.joinpath(*WORK_REL.split("/"))
+
+    if inspect_lock:
+        _inspect_existing_lock(home)
 
     if os.path.lexists(store_root):
         work_slot = _strict_slot(store_root, work_path.name, "publisher work directory")
@@ -1920,36 +2180,15 @@ def _preflight(
     _validate_output_parents(home, active_aliases)
 
     all_sources = sorted(set(old_sources) | set(candidates))
-    view_present: dict[str, bool] = {}
-    for source_id in all_sources:
-        slot = _strict_slot(sources_root, source_id, f"publication {source_id!r}")
-        present = slot is not None
-        view_present[source_id] = present
-        old_source = old_sources.get(source_id)
-        if old_source is None:
-            if present:
-                raise _error(
-                    f"unowned publication destination already exists: {sources_root / source_id}"
-                )
-            continue
-        if present:
-            digest = _current_tree_digest(slot, f"owned publication {source_id!r}")
-            if digest != old_source.digest:
-                raise _error(f"owned publication {source_id!r} does not match its receipt")
-
     all_link_keys = sorted(set(old_links) | set(new_links))
-    link_present: dict[_LinkKey, bool] = {}
-    for key in all_link_keys:
-        target_root = _target_root_path(home, key.target)
-        label = f"{key.target} skill {key.skill!r}"
-        slot = _strict_slot(target_root, key.skill, label)
-        present = slot is not None
-        link_present[key] = present
-        old_link = old_links.get(key)
-        if present:
-            if old_link is None:
-                raise _error(f"unowned {label} entry already exists: {slot}")
-            _require_expected_link(slot, old_link, label)
+    view_present, link_present = _inspect_owned_slots(
+        home,
+        old_sources,
+        candidates,
+        old_links,
+        new_links,
+        during_publication=False,
+    )
 
     view_changes: dict[str, str] = {}
     actions: list[str] = []
@@ -2145,6 +2384,79 @@ def _open_lock_descriptor(path: Path, *, create: bool) -> int:
     return os.open(path, flags, 0o644)
 
 
+def _remove_created_lock_windows(path: Path, witness: os.stat_result) -> None:
+    """Delete a lock file we created only if no other handle holds it."""
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+
+    class _FileDispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    set_file_info = kernel32.SetFileInformationByHandle
+    set_file_info.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    )
+    set_file_info.restype = wintypes.BOOL
+
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    # dwShareMode=0 succeeds only when zero other processes hold any handle.
+    handle = create_file(
+        str(path),
+        0x00010000 | 0x80000000,  # DELETE | GENERIC_READ
+        0,
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+        None,
+    )
+    if handle == ctypes.c_void_p(-1).value:
+        return
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close_handle(handle)
+        return
+    try:
+        st = os.fstat(descriptor)
+        if not stat.S_ISREG(st.st_mode) or not os.path.samestat(st, witness):
+            return
+        data = os.read(descriptor, len(LOCK_MARKER) + 1)
+        if data != LOCK_MARKER:
+            return
+        info = _FileDispositionInfo(1)
+        set_file_info(
+            msvcrt.get_osfhandle(descriptor),
+            4,  # FileDispositionInfo
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+    except OSError:
+        return
+    finally:
+        os.close(descriptor)
+
+
 class _WriterLock:
     def __init__(self, home: Path) -> None:
         self.home = home
@@ -2152,24 +2464,42 @@ class _WriterLock:
         self.file: BinaryIO | None = None
         self._windows_locked = False
         self._posix_locked = False
+        self._created = False
+        self._witness: os.stat_result | None = None
+        self._created_dirs: list[_DirectoryAcquisition] = []
+        self._committed = False
+
+    def mark_committed(self) -> None:
+        self._committed = True
+
+    def _cleanup_created_dirs(self) -> None:
+        for acquisition in reversed(self._created_dirs):
+            if not os.path.lexists(acquisition.path):
+                continue
+            try:
+                if _owns_directory(acquisition):
+                    os.rmdir(acquisition.path)
+            except (OSError, PublicationError):
+                pass
+        self._created_dirs.clear()
 
     def __enter__(self) -> _WriterLock:
         store_root = self.path.parent
-        _ensure_directory(store_root, self.home, [])
-        slot = _strict_slot(store_root, self.path.name, "publisher lock")
-        created = slot is None
         try:
-            descriptor = _open_lock_descriptor(self.path, create=created)
-        except FileExistsError:
-            created = False
+            _ensure_directory(store_root, self.home, self._created_dirs)
             slot = _strict_slot(store_root, self.path.name, "publisher lock")
-            if slot is None:
-                raise _error("publisher lock appeared with unsafe spelling")
-            descriptor = _open_lock_descriptor(self.path, create=False)
-        except OSError as exc:
-            raise _error(f"cannot open publisher lock {self.path}: {exc}") from exc
-        self.file = os.fdopen(descriptor, "r+b", buffering=0)
-        try:
+            created = slot is None
+            try:
+                descriptor = _open_lock_descriptor(self.path, create=created)
+            except FileExistsError:
+                created = False
+                slot = _strict_slot(store_root, self.path.name, "publisher lock")
+                if slot is None:
+                    raise _error("publisher lock appeared with unsafe spelling")
+                descriptor = _open_lock_descriptor(self.path, create=False)
+            except OSError as exc:
+                raise _error(f"cannot open publisher lock {self.path}: {exc}") from exc
+            self.file = os.fdopen(descriptor, "r+b", buffering=0)
             st = os.fstat(descriptor)
             if not stat.S_ISREG(st.st_mode):
                 raise _error(f"publisher lock is not a regular file: {self.path}")
@@ -2210,28 +2540,46 @@ class _WriterLock:
                 raise _error(
                     f"publisher lock has a foreign or incomplete marker: {self.path}"
                 )
+            self._created = created
+            self._witness = st
             return self
         except BaseException:
             self.__exit__(*sys.exc_info())
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if self.file is None:
-            return
-        descriptor = self.file.fileno()
-        try:
-            if self._windows_locked:
-                import msvcrt
+        should_remove_lock = (
+            self._created and not self._committed and self._witness is not None
+        )
+        if self.file is not None:
+            descriptor = self.file.fileno()
+            try:
+                if should_remove_lock and self._posix_locked and self._witness is not None:
+                    try:
+                        current_st = os.lstat(self.path)
+                        if not (stat.S_ISLNK(current_st.st_mode) or _is_reparse(current_st)):
+                            if os.path.samestat(current_st, self._witness):
+                                os.unlink(self.path)
+                    except OSError:
+                        pass
+                if self._windows_locked:
+                    import msvcrt
 
-                self.file.seek(0)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            elif self._posix_locked:
-                import fcntl
+                    self.file.seek(0)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                    self._windows_locked = False
+                elif self._posix_locked:
+                    import fcntl
 
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            self.file.close()
-            self.file = None
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    self._posix_locked = False
+            finally:
+                self.file.close()
+                self.file = None
+        if should_remove_lock and os.name == "nt" and self._witness is not None:
+            _remove_created_lock_windows(self.path, self._witness)
+        if not self._committed and self._created_dirs:
+            self._cleanup_created_dirs()
 
 
 def _verify_pre_mutation(plan: _Plan) -> None:
@@ -2251,26 +2599,14 @@ def _verify_pre_mutation(plan: _Plan) -> None:
             raise _error("ownership receipt changed during publication")
 
     old_sources = plan.old_receipt.sources if plan.old_receipt else {}
-    sources_root = home.joinpath(*SOURCES_REL.split("/"))
-    for source_id in sorted(set(old_sources) | set(plan.candidates)):
-        slot = _strict_slot(sources_root, source_id, f"publication {source_id!r}")
-        old_source = old_sources.get(source_id)
-        if old_source is None:
-            if slot is not None:
-                raise _error(f"unowned publication {source_id!r} appeared during publication")
-        elif slot is not None:
-            if _current_tree_digest(slot, f"owned publication {source_id!r}") != old_source.digest:
-                raise _error(f"owned publication {source_id!r} changed during publication")
-
-    for key in sorted(set(plan.old_links) | set(plan.new_links)):
-        target_root = _target_root_path(home, key.target)
-        label = f"{key.target} skill {key.skill!r}"
-        slot = _strict_slot(target_root, key.skill, label)
-        old_link = plan.old_links.get(key)
-        if slot is not None:
-            if old_link is None:
-                raise _error(f"unowned {label} appeared during publication")
-            _require_expected_link(slot, old_link, label)
+    _inspect_owned_slots(
+        home,
+        old_sources,
+        plan.candidates,
+        plan.old_links,
+        plan.new_links,
+        during_publication=True,
+    )
 
 
 def _verify_new_outputs(plan: _Plan) -> None:
@@ -2504,7 +2840,7 @@ def _recover(work: Path, record: _TransactionRecord) -> list[str]:
     return failures
 
 
-def _execute_plan(plan: _Plan) -> Report:
+def _execute_plan(plan: _Plan, *, on_commit: Any = None) -> Report:
     if not plan.actions:
         return plan.report
 
@@ -2518,6 +2854,25 @@ def _execute_plan(plan: _Plan) -> Report:
         if os.path.lexists(work):
             raise _error(f"publisher work directory appeared during publication: {work}")
         _acquire_directory(record.work)
+
+        # Probe directory-symlink privilege inside the transient workspace before
+        # any live mutation (including content-only updates and retirements).
+        probe_target = work / "link-probe-target"
+        probe_link = work / "link-probe"
+        os.mkdir(probe_target)
+        _create_directory_link(probe_link, probe_target)
+        probe_installed = work / "link-probe-installed"
+        probe_transfer = _Transfer(
+            probe_link, probe_installed, os.lstat(probe_link), os.name != "nt"
+        )
+        _install_directory_link(probe_transfer)
+        _require_expected_link(probe_installed, probe_target, "directory-symlink probe")
+        if not _same_entry(probe_installed, probe_transfer.witness):
+            raise _error("directory-symlink installation did not preserve identity")
+        probe_installed.unlink()
+        if os.path.lexists(probe_link):
+            probe_link.unlink()
+        probe_target.rmdir()
 
         staged_views: dict[str, Path] = {}
         if any(change != "remove" for change in plan.view_changes.values()):
@@ -2539,23 +2894,6 @@ def _execute_plan(plan: _Plan) -> Report:
             for key, change in plan.link_changes.items()
             if change in {"create", "retarget", "repair"}
         ]
-        if links_to_create:
-            probe_target = work / "link-probe-target"
-            probe_link = work / "link-probe"
-            os.mkdir(probe_target)
-            _create_directory_link(probe_link, probe_target)
-            probe_installed = work / "link-probe-installed"
-            probe_transfer = _Transfer(
-                probe_link, probe_installed, os.lstat(probe_link), os.name != "nt"
-            )
-            _install_directory_link(probe_transfer)
-            _require_expected_link(probe_installed, probe_target, "directory-symlink probe")
-            if not _same_entry(probe_installed, probe_transfer.witness):
-                raise _error("directory-symlink installation did not preserve identity")
-            probe_installed.unlink()
-            if os.path.lexists(probe_link):
-                probe_link.unlink()
-            probe_target.rmdir()
 
         _verify_pre_mutation(plan)
 
@@ -2664,6 +3002,9 @@ def _execute_plan(plan: _Plan) -> Report:
             f"publication failed; previous outputs were restored: {exc}"
         ) from exc
 
+    if on_commit is not None:
+        on_commit()
+
     try:
         for write in record.file_writes:
             _cleanup_file_temporary(write)
@@ -2701,28 +3042,45 @@ def _publish(
         raise _error(f"user_home is not a directory: {resolved_user_home}")
 
     context = _BinaryContext(
+        home=home_path,
         user_home=resolved_user_home,
         env=os.environ if env is None else env,
         runner=LocalBinaryRunner() if runner is None else runner,
     )
 
     archives, binaries = _load_catalog(catalog)
-    candidates, skipped = _build_candidates(
-        home_path,
-        archives,
-        binaries,
-        reserved_names,
-        context,
-    )
-    receipt_bytes = json_bytes(_receipt_value(candidates))
 
     if dry_run:
-        plan = _preflight(home_path, candidates, skipped, receipt_bytes)
+        candidates, skipped = _build_candidates(
+            home_path,
+            archives,
+            binaries,
+            reserved_names,
+            context,
+        )
+        receipt_bytes = json_bytes(_receipt_value(candidates))
+        plan = _preflight(
+            home_path, candidates, skipped, receipt_bytes, inspect_lock=True
+        )
         return plan.report
 
-    with _WriterLock(home_path):
-        plan = _preflight(home_path, candidates, skipped, receipt_bytes)
-        return _execute_plan(plan)
+    with _WriterLock(home_path) as lock:
+        candidates, skipped = _build_candidates(
+            home_path,
+            archives,
+            binaries,
+            reserved_names,
+            context,
+        )
+        receipt_bytes = json_bytes(_receipt_value(candidates))
+        plan = _preflight(
+            home_path, candidates, skipped, receipt_bytes, inspect_lock=False
+        )
+        if not plan.actions:
+            if os.path.lexists(home_path.joinpath(*RECEIPT_REL.split("/"))):
+                lock.mark_committed()
+            return plan.report
+        return _execute_plan(plan, on_commit=lock.mark_committed)
 
 
 def publish(

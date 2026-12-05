@@ -50,6 +50,7 @@ OUTPUTS = {**HOOK_OUTPUTS, **SKILL_OUTPUTS}
 
 
 def stage_fixture(stage, declarations):
+    put(stage / 'moshi-config/config.toml', '[gateway]\ninline_visuals = true\n')
     put(stage / hooks.CLAUDE_SETTINGS,
         {'hooks': declarations['claude'], 'env': {'CLAUDE_CODE_PLUGIN_DIRS': str(stage / hooks.CLAUDE_PLUGIN)}})
     put(stage / hooks.CODEX_HOOKS, {'hooks': declarations['codex']})
@@ -245,11 +246,14 @@ class MoshiHooksTests(unittest.TestCase):
         self.assertTrue((self.home / PI).is_file())
 
     def test_detects_new_or_changed_contract_before_publishing(self):
-        extra = self.stage / '.pi/new-sidecar.json'
-        put(extra, {})
-        with self.assertRaisesRegex(ValueError, 'new-sidecar'):
-            self.publish()
-        extra.unlink()
+        for rel_extra in ('.pi/new-sidecar.json', '.agents/skills/moshi-visuals/SKILL.md'):
+            with self.subTest(extra=rel_extra):
+                extra = self.stage / rel_extra
+                put(extra, {})
+                with self.assertRaisesRegex(ValueError, Path(rel_extra).name):
+                    self.publish()
+                self.assertFalse(self.home.exists())
+                extra.unlink()
         for removed in (COPILOT, CLAUDE_SKILL, CODEX_SKILL):
             with self.subTest(removed=removed):
                 missing = self.stage / removed

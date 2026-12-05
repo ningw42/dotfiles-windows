@@ -93,8 +93,12 @@ def unique_fields(pairs):
 def validate(stage, hooks):
     # New companion files or declaration changes need review; don't partially
     # install an upgrade or silently drop a new component of its integration.
-    files = {path.relative_to(stage).as_posix() for agent in ('.pi', '.claude', '.codex', '.copilot', '.config/opencode')
-             for path in (stage / agent).rglob('*') if not path.is_dir()}
+    files = {
+        path.relative_to(stage).as_posix()
+        for agent in ('.agents', '.pi', '.claude', '.codex', '.copilot', '.config/opencode')
+        for path in (stage / agent).rglob('*')
+        if path.is_symlink() or not path.is_dir()
+    }
     expected_files = {*SHARED, *OUTPUTS, *SKILLS}
     require(files == expected_files, f'Moshi changed generated files: {sorted(files ^ expected_files)}')
     contents = {key: check_path(stage, key).read_bytes() for key in files}

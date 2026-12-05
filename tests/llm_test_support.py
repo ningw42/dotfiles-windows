@@ -22,37 +22,67 @@ def prepare_source(source):
     shutil.copyfile(REPO_ROOT / "render_llm_config.py", source / "render_llm_config.py")
 
 
-def render_template(path, *, home="C:/Users/fixture", text=None, extra_data=None, local_app_data=None):
+def render_template(
+    path,
+    *,
+    home="C:/Users/fixture",
+    dest_dir=None,
+    source_dir=None,
+    text=None,
+    extra_data=None,
+    local_app_data=None,
+):
     import json
 
     if not CHEZMOI:
         raise RuntimeError("chezmoi is required for template rendering")
     with tempfile.TemporaryDirectory(prefix="llm render ") as temporary:
         root = Path(temporary)
-        source = root / "source"
-        source.mkdir()
+        source = Path(source_dir) if source_dir is not None else root / "source"
+        source.mkdir(parents=True, exist_ok=True)
         prepare_source(source)
         config = root / "config.json"
         config.write_text("{}", encoding="utf-8")
+        extra = dict(extra_data or {})
+        extra_chezmoi = extra.pop("chezmoi", {})
+        resolved_dest = dest_dir if dest_dir is not None else home
+        chezmoi_data = {
+            "homeDir": str(home),
+            "destDir": str(resolved_dest),
+            "sourceDir": str(source),
+            "os": "windows",
+            **extra_chezmoi,
+        }
         data = {
-            "chezmoi": {"homeDir": home, "destDir": home, "os": "windows"},
+            "chezmoi": chezmoi_data,
             "llm_python": sys.executable,
             "llm_pwsh": POWERSHELL or "C:/Program Files/PowerShell/7/pwsh.exe",
             "colorscheme": "catppuccin-mocha",
-            **(extra_data or {}),
+            **extra,
         }
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CHEZMOI_")}
+        env.update(
+            {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                "XDG_CACHE_HOME": str(root / "xdg-cache"),
+                "XDG_DATA_HOME": str(root / "xdg-data"),
+                "XDG_STATE_HOME": str(root / "xdg-state"),
+                "APPDATA": str(root / "appdata"),
+                "LOCALAPPDATA": str(local_app_data or root / "localappdata"),
+            }
+        )
         result = subprocess.run(
             [CHEZMOI, "execute-template", "--source", str(source),
-             "--config", str(config), "--destination", str(root / "destination"),
+             "--config", str(config), "--config-format", "json",
+             "--destination", str(resolved_dest),
              "--persistent-state", str(root / "state.boltdb"), "--cache", str(root / "cache"),
              "--override-data", json.dumps(data), "--no-tty", "--no-pager", "--refresh-externals=never"],
             input=text if text is not None else (REPO_ROOT / path).read_text("utf-8"),
             capture_output=True, text=True, encoding="utf-8", timeout=30,
             cwd=root,
-            env={
-                **{k: v for k, v in os.environ.items() if not k.upper().startswith("CHEZMOI_")},
-                "LOCALAPPDATA": str(local_app_data or root / "localappdata"),
-            },
+            env=env,
         )
         if result.returncode:
             raise AssertionError(f"Template rendering failed: {result.stderr}")

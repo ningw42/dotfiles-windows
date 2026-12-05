@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -28,12 +29,16 @@ from urllib.parse import quote
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(TESTS_ROOT))
+import llm_test_support  # noqa: E402
 import manage_skills as publisher  # noqa: E402
 
 
-CHEZMOI = shutil.which("chezmoi")
+CHEZMOI = llm_test_support.CHEZMOI
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 STORE_REL = ".local/share/llm-agents/skill-store"
 SOURCES_REL = f"{STORE_REL}/sources"
@@ -53,20 +58,43 @@ EXPECTED_MATT_DEPENDENCIES = {
     "grill-with-docs": ("grilling", "domain-modeling"),
     "tdd": ("codebase-design",),
     "implement": ("code-review", "tdd"),
+    "implement-spec": ("code-review", "tdd", "setup-matt-pocock-skills"),
     "improve-codebase-architecture": ("codebase-design", "grilling", "domain-modeling"),
+    "retro": ("writing-for-agents",),
     "wayfinder": (
-        "codebase-design",
         "grilling",
         "domain-modeling",
         "research",
         "prototype",
-        "wizard",
+        "setup-matt-pocock-skills",
     ),
     "code-review": ("setup-matt-pocock-skills",),
     "to-spec": ("setup-matt-pocock-skills",),
     "to-tickets": ("setup-matt-pocock-skills",),
-    "triage": ("setup-matt-pocock-skills",),
+    "triage": ("grilling", "domain-modeling", "setup-matt-pocock-skills"),
 }
+
+
+def create_verified_junction(testcase, link: Path, target: Path) -> None:
+    """Create a real Windows NTFS junction; never silently substitute a symlink."""
+
+    if os.name != "nt":
+        testcase.skipTest("NTFS junctions are Windows-only")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        testcase.skipTest(f"mklink /J unavailable: {res.stderr.strip() or res.stdout.strip()}")
+    st = os.lstat(link)
+    testcase.assertEqual(
+        getattr(st, "st_reparse_tag", None),
+        IO_REPARSE_TAG_MOUNT_POINT,
+        f"expected NTFS mount-point junction at {link}",
+    )
 
 
 def canonical_json_bytes(value):
@@ -502,23 +530,51 @@ class ArchivePublicationTests(PublisherCase):
 
     def test_matt_and_custom_archive_requires_dependencies_are_enforced(self):
         root = self.source_root("mattpocock-skills")
-        for name in ("implement", "tdd", "code-review", "codebase-design", "setup-matt-pocock-skills"):
+        all_skills = sorted(
+            set(EXPECTED_MATT_DEPENDENCIES)
+            | {dep for deps in EXPECTED_MATT_DEPENDENCIES.values() for dep in deps}
+        )
+        for name in all_skills:
             write_skill(root, f"skills/{name}", name)
 
         # Complete closure succeeds
         report = self.publish(
             {"archives": {"mattpocock-skills": self.archive_decl(root)}}, dry_run=True
         )
-        self.assertEqual(dict(report.sources), {
-            "mattpocock-skills": ("code-review", "codebase-design", "implement", "setup-matt-pocock-skills", "tdd"),
-        })
+        self.assertEqual(dict(report.sources), {"mattpocock-skills": tuple(all_skills)})
 
-        # Filtering out a prerequisite fails
-        with self.assertRaisesRegex(publisher.PublicationError, "implement.*tdd"):
-            self.publish(
-                {"archives": {"mattpocock-skills": self.archive_decl(root, exclude=["skills/tdd"])}},
-                dry_run=True,
-            )
+        def closure(start_skill):
+            needed = set()
+            stack = [start_skill]
+            while stack:
+                cur = stack.pop()
+                if cur in needed:
+                    continue
+                needed.add(cur)
+                stack.extend(EXPECTED_MATT_DEPENDENCIES.get(cur, ()))
+            return sorted(needed)
+
+        # Filtering to each skill's transitive closure minus one required companion fails closed.
+        for skill, missing, pattern in (
+            ("implement", "tdd", r"implement.*tdd"),
+            ("implement-spec", "tdd", r"implement-spec.*tdd"),
+            ("implement-spec", "code-review", r"implement-spec.*code-review"),
+            ("implement-spec", "setup-matt-pocock-skills", r"requires selected skills.*setup-matt-pocock-skills"),
+            ("retro", "writing-for-agents", r"retro.*writing-for-agents"),
+            ("triage", "grilling", r"triage.*grilling"),
+            ("wayfinder", "setup-matt-pocock-skills", r"wayfinder.*setup-matt-pocock-skills"),
+        ):
+            with self.subTest(skill=skill, missing=missing):
+                selected = [f"skills/{name}" for name in closure(skill) if name != missing]
+                with self.assertRaisesRegex(publisher.PublicationError, pattern):
+                    self.publish(
+                        {
+                            "archives": {
+                                "mattpocock-skills": self.archive_decl(root, include=selected)
+                            }
+                        },
+                        dry_run=True,
+                    )
 
         # Custom intra-source requires works on any archive source
         custom = self.source_root("custom")
@@ -577,7 +633,7 @@ class BinaryStdoutPublicationTests(PublisherCase):
         self.publish(catalog, runner=runner)
         self.assertEqual(runner.stdout_calls[1][1], ("docs", "--emit-skill"))
 
-        # Native mode rejects missing frontmatter, wrong name, or empty/comment-only description.
+        # Native mode rejects missing frontmatter, wrong name, malformed/null/unterminated/duplicate descriptions.
         for bad in (
             b"# plain markdown without frontmatter\n",
             skill_bytes("wrong-name", description="mismatch"),
@@ -587,8 +643,19 @@ class BinaryStdoutPublicationTests(PublisherCase):
             b'---\nname: tool\ndescription: "   "\n---\nbody\n',
             b"---\nname: tool\ndescription: # comment only\n---\nbody\n",
             b"---\nname: tool\ndescription: |\n---\nbody\n",
+            b"---\nname: tool\ndescription: null\n---\nbody\n",
+            b"---\nname: tool\ndescription: ~\n---\nbody\n",
+            b"---\nname: tool\ndescription: Null\n---\nbody\n",
+            b"---\nname: tool\ndescription: true\n---\nbody\n",
+            b"---\nname: tool\ndescription: 123\n---\nbody\n",
+            b'---\nname: tool\ndescription: "unterminated\n---\nbody\n',
+            b"---\nname: tool\ndescription: 'unterminated\n---\nbody\n",
+            b"---\nname: tool\ndescription: [not, string]\n---\nbody\n",
+            b"---\nname: tool\ndescription: {nested: map}\n---\nbody\n",
+            b"---\nname: tool\ndescription: |invalid\n  text\n---\nbody\n",
+            b"---\nname: tool\ndescription: first valid\ndescription: second duplicate\n---\nbody\n",
         ):
-            with self.subTest(bad=bad[:40]):
+            with self.subTest(bad=bad[:50]):
                 bad_runner = FakeRunner(stdout_map={"tool.exe": bad})
                 before = managed_snapshot(self.home)
                 with self.assertRaises(publisher.PublicationError):
@@ -660,44 +727,43 @@ class BinaryStdoutPublicationTests(PublisherCase):
         self.require_symlinks()
         user_home = self.root / "user ' ‘quoted’ 雪"
         local_app = self.root / "local app ' 雪"
+        roaming_app = self.root / "roaming app ' 雪"
         dest_home = self.root / "dest ' ‘quoted’ 雪"
         dest_home.mkdir()
 
-        # Scoop-style version junction inside user_home.
+        # Scoop-style version junction inside user_home (real NTFS junction on Windows).
         version_dir = user_home / "scoop/apps/herdr-core/0.1.22"
         self.make_exe(version_dir, "herdr-core.exe")
         current_link = user_home / "scoop/apps/herdr-core/current"
         if os.name == "nt":
-            res = subprocess.run(
-                ["cmd", "/d", "/c", "mklink", "/J", str(current_link), str(version_dir)],
-                capture_output=True, text=True, check=False,
-            )
-            if res.returncode != 0:
-                os.symlink(str(version_dir), str(current_link), target_is_directory=True)
+            create_verified_junction(self, current_link, version_dir)
         else:
             os.symlink(str(version_dir), str(current_link), target_is_directory=True)
 
         self.make_exe(local_app, "Programs/Custom Tool/tool.exe")
+        self.make_exe(roaming_app, "Vendor/roaming-tool.exe")
         runner = FakeRunner(
             stdout_map={
                 "herdr-core.exe": skill_bytes("herdr-core"),
                 "tool.exe": skill_bytes("env-tool"),
+                "roaming-tool.exe": skill_bytes("roaming-tool"),
             }
         )
         catalog = {
             "binaries": {
                 "herdr-core": {"executable": "scoop/apps/herdr-core/current/herdr-core.exe"},
                 "env-tool": {"executable": "{LOCALAPPDATA}/Programs/Custom Tool/tool.exe"},
+                "roaming-tool": {"executable": "{APPDATA}/Vendor/roaming-tool.exe"},
             }
         }
         report = publisher.publish(
             dest_home,
             catalog,
             user_home=user_home,
-            env={"LOCALAPPDATA": str(local_app)},
+            env={"LOCALAPPDATA": str(local_app), "APPDATA": str(roaming_app)},
             runner=runner,
         )
-        self.assertEqual(set(report.sources), {"env-tool", "herdr-core"})
+        self.assertEqual(set(report.sources), {"env-tool", "herdr-core", "roaming-tool"})
         self.assertEqual(
             runner.stdout_calls[0][0],
             local_app / "Programs/Custom Tool/tool.exe",
@@ -706,6 +772,44 @@ class BinaryStdoutPublicationTests(PublisherCase):
             runner.stdout_calls[1][0],
             user_home / "scoop/apps/herdr-core/current/herdr-core.exe",
         )
+        self.assertEqual(
+            runner.stdout_calls[2][0],
+            roaming_app / "Vendor/roaming-tool.exe",
+        )
+
+        # Redirected parent (junction or symlink) and redirected leaf escaping anchor are refused BEFORE calling runner.
+        outside = self.root / "outside-exe-dir"
+        outside_exe = self.make_exe(outside, "evil.exe")
+        calls_before = len(runner.stdout_calls)
+
+        parent_escape_dir = user_home / "scoop/apps/escaped"
+        if os.name == "nt":
+            create_verified_junction(self, parent_escape_dir, outside)
+        else:
+            parent_escape_dir.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(outside), str(parent_escape_dir), target_is_directory=True)
+        with self.assertRaisesRegex(publisher.PublicationError, "escapes its anchor"):
+            publisher.publish(
+                dest_home,
+                {"binaries": {"escaped": {"executable": "scoop/apps/escaped/evil.exe"}}},
+                user_home=user_home,
+                runner=runner,
+                dry_run=True,
+            )
+        self.assertEqual(len(runner.stdout_calls), calls_before)
+
+        leaf_escape = local_app / "Programs/leaf-escape.exe"
+        os.symlink(str(outside_exe), str(leaf_escape))
+        with self.assertRaisesRegex(publisher.PublicationError, "escapes its anchor"):
+            publisher.publish(
+                dest_home,
+                {"binaries": {"leaf-esc": {"executable": "{LOCALAPPDATA}/Programs/leaf-escape.exe"}}},
+                user_home=user_home,
+                env={"LOCALAPPDATA": str(local_app)},
+                runner=runner,
+                dry_run=True,
+            )
+        self.assertEqual(len(runner.stdout_calls), calls_before)
 
         # Reject disallowed placeholders, non-relative paths, traversal, and wrapper-only keys without description.
         bad_decls = [
@@ -883,6 +987,26 @@ class MoshiInstallPublicationTests(PublisherCase):
             write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
             write_bytes(stage / ".agents/skills/moshi-visuals/SKILL.md", valid)
 
+        def plugin_skill_file(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".claude/moshi-plugin/skills/new/SKILL.md", skill_bytes("new"))
+
+        def plugin_empty_skills_dir(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            (stage / ".claude/moshi-plugin/skills").mkdir(parents=True)
+
+        def plugin_stray_skill_md(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".claude/moshi-plugin/extra/SKILL.md", skill_bytes("extra"))
+
+        def extra_empty_skill_subdir(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            (stage / ".claude/skills/moshi-visuals/empty-sub").mkdir(parents=True)
+
         def bad_frontmatter(_exe, stage, _targets):
             write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", skill_bytes("wrong-name"))
             write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
@@ -899,6 +1023,10 @@ class MoshiInstallPublicationTests(PublisherCase):
             ("extra-support", extra_support_file, "inventory drift|unexpected"),
             ("extra-skill", extra_skill_dir, "inventory drift|unexpected"),
             ("unexpected-agents", unexpected_agents_skill, "inventory drift|unexpected"),
+            ("plugin-skill-file", plugin_skill_file, "inventory drift|unexpected"),
+            ("plugin-empty-skills", plugin_empty_skills_dir, "inventory drift|unexpected"),
+            ("plugin-stray-skill", plugin_stray_skill_md, "inventory drift|unexpected"),
+            ("extra-empty-subdir", extra_empty_skill_subdir, "inventory drift|unexpected"),
             ("bad-frontmatter", bad_frontmatter, "frontmatter name"),
             ("symlink-in-stage", symlink_in_stage, "symlink or reparse"),
         ):
@@ -906,6 +1034,50 @@ class MoshiInstallPublicationTests(PublisherCase):
                 with self.assertRaisesRegex(publisher.PublicationError, pattern):
                     self.publish(catalog, env=env, runner=FakeRunner(moshi_handler=handler))
                 self.assertFalse((self.home / STORE_REL).exists())
+
+    def test_moshi_scratch_stays_outside_home_even_when_temp_env_is_under_home(self):
+        self.require_symlinks()
+        local_app, _ = self.make_moshi_env()
+        valid = skill_bytes("moshi-visuals", description="Inline visuals")
+        observed_stages = []
+
+        def emit(_exe, stage, _targets):
+            observed_stages.append(stage)
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+
+        in_home_temp = self.home / "AppData/Local/Temp"
+        in_home_temp.mkdir(parents=True)
+        env = {
+            "LOCALAPPDATA": str(local_app),
+            "TEMP": str(in_home_temp),
+            "TMP": str(in_home_temp),
+            "TMPDIR": str(in_home_temp),
+        }
+        before = snapshot_entry(self.home)
+        runner = FakeRunner(moshi_handler=emit)
+        self.publish(self.moshi_catalog(), dry_run=True, env=env, runner=runner)
+        self.assertEqual(snapshot_entry(self.home), before)
+        self.assertEqual(len(observed_stages), 1)
+        stage_resolved = observed_stages[0].resolve()
+        home_resolved = self.home.resolve()
+        self.assertNotIn(home_resolved, (stage_resolved, *stage_resolved.parents))
+
+        # When every configured scratch location falls inside home, fail cleanly before writing under home.
+        blocked_env = {
+            "LOCALAPPDATA": str(local_app),
+            "TEMP": str(in_home_temp),
+            "TMP": str(in_home_temp),
+            "TMPDIR": str(in_home_temp),
+            "SystemRoot": str(self.home / "win"),
+            "WINDIR": str(self.home / "win"),
+            "PUBLIC": str(in_home_temp),
+            "ProgramData": str(in_home_temp),
+        }
+        if os.name == "nt":
+            with self.assertRaisesRegex(publisher.PublicationError, "outside destination home"):
+                self.publish(self.moshi_catalog(), dry_run=True, env=blocked_env, runner=runner)
+            self.assertEqual(snapshot_entry(self.home), before)
 
     def test_moshi_install_validation_and_global_collision_with_absent_optional_binary(self):
         # Forbids agents target (explicit or default) and stdout-only options.
@@ -1062,18 +1234,16 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
     def test_unowned_modified_redirected_and_case_colliding_outputs_are_refused(self):
         root, catalog = self.simple_archive("example", "one")
 
-        # Foreign Claude directory blocks all publication without mutating anything.
+        # Foreign Claude directory blocks all publication without mutating anything (even on fresh home).
         foreign_claude = self.home / ".claude/skills/one"
         write_bytes(foreign_claude / "mine.txt", b"preserve\n")
+        before_fresh = snapshot_entry(self.home)
         with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill"):
             self.publish(catalog, dry_run=True)
-        self.assertFalse((self.home / STORE_REL).exists())
+        self.assertEqual(snapshot_entry(self.home), before_fresh)
         with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill"):
             self.publish(catalog)
-        self.assertFalse((self.home / SOURCES_REL).exists())
-        self.assertFalse((self.home / RECEIPT_REL).exists())
-        self.assertFalse(os.path.lexists(self.home / ".agents/skills/one"))
-        self.assertEqual((foreign_claude / "mine.txt").read_bytes(), b"preserve\n")
+        self.assertEqual(snapshot_entry(self.home), before_fresh)
         shutil.rmtree(foreign_claude)
 
         # Case-spelling collision in .agents/skills is refused.
@@ -1083,7 +1253,7 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
             self.publish(catalog)
         shutil.rmtree(collision)
 
-        # Publish cleanly, then tamper with store file and symlink target.
+        # Publish cleanly, then tamper with store file, add empty dir, and redirect symlink target.
         self.publish(catalog)
         marker = self.home / SOURCES_REL / "example/skills/one/SKILL.md"
         original = marker.read_bytes()
@@ -1091,6 +1261,39 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
         with self.assertRaisesRegex(publisher.PublicationError, "does not match its receipt"):
             self.publish(catalog)
         marker.write_bytes(original)
+
+        # Manually added empty directory in managed store blocks BOTH update and retirement and is preserved.
+        empty_dir = self.home / SOURCES_REL / "example/skills/one/user-empty-dir"
+        empty_dir.mkdir()
+        write_bytes(root / "skills/one/SKILL.md", skill_bytes("one", body="updated\n"))
+        before_empty = managed_snapshot(self.home)
+        with self.assertRaisesRegex(publisher.PublicationError, "unexpected empty directory"):
+            self.publish(catalog)
+        self.assertEqual(managed_snapshot(self.home), before_empty)
+        self.assertTrue(empty_dir.is_dir())
+        with self.assertRaisesRegex(publisher.PublicationError, "unexpected empty directory"):
+            self.publish({"archives": {}, "binaries": {}})
+        self.assertEqual(managed_snapshot(self.home), before_empty)
+        self.assertTrue(empty_dir.is_dir())
+        empty_dir.rmdir()
+        write_bytes(root / "skills/one/SKILL.md", original)
+
+        # Foreign slot arriving mid-staging (caught by pre-mutation check) is also refused and preserved.
+        write_skill(root, "skills/two", "two")
+        arriving_slot = self.home / ".claude/skills/two"
+        original_write_tree = publisher._write_tree
+
+        def inject_arriving_slot(path, files):
+            original_write_tree(path, files)
+            if not arriving_slot.exists():
+                write_bytes(arriving_slot / "user-arrived.txt", b"keep\n")
+
+        with mock.patch.object(publisher, "_write_tree", side_effect=inject_arriving_slot):
+            with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill.*appeared"):
+                self.publish(catalog)
+        self.assertEqual((arriving_slot / "user-arrived.txt").read_bytes(), b"keep\n")
+        shutil.rmtree(arriving_slot)
+        shutil.rmtree(root / "skills/two")
 
         claude_link = self.home / ".claude/skills/one"
         claude_link.unlink()
@@ -1112,17 +1315,13 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
             self.publish({"archives": {"example": self.archive_decl(root)}}, dry_run=True)
         (root / "skills/one/link.txt").unlink()
 
-        # Windows junction inside selected archive is refused.
+        # Windows NTFS junction inside selected archive is refused (verified real junction).
         if os.name == "nt":
             junction = root / "skills/one/junc"
-            res = subprocess.run(
-                ["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
-                capture_output=True, text=True, check=False,
-            )
-            if res.returncode == 0:
-                with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-                    self.publish({"archives": {"example": self.archive_decl(root)}}, dry_run=True)
-                junction.rmdir()
+            create_verified_junction(self, junction, outside)
+            with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
+                self.publish({"archives": {"example": self.archive_decl(root)}}, dry_run=True)
+            junction.rmdir()
 
         # Redirected output parent (.claude) is refused without escaping into outside.
         os.symlink(str(outside), str(self.home / ".claude"), target_is_directory=True)
@@ -1189,19 +1388,40 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
     def test_invalid_receipts_and_lock_contention_and_leftover_work_are_refused(self):
         _, catalog = self.simple_archive("example", "one")
 
-        # Writer lock contention
+        # Writer lock contention (contending publisher fails nonblocking without deleting the in-use lock)
         with held_writer_lock(self.home):
             with self.assertRaisesRegex(publisher.PublicationError, "another skill publisher"):
                 self.publish(catalog)
+        self.assertTrue((self.home / LOCK_REL).is_file())
+        self.assertEqual((self.home / LOCK_REL).read_bytes(), b"chezmoi skill publisher lock\n")
         self.assertFalse((self.home / RECEIPT_REL).exists())
 
-        # Foreign lock marker preserved
+        # Foreign lock marker preserved in BOTH dry-run and live runs without creating outputs.
         lock = self.home / LOCK_REL
+        lock.parent.mkdir(parents=True, exist_ok=True)
         lock.write_bytes(b"foreign lock\n")
-        with self.assertRaisesRegex(publisher.PublicationError, "foreign or incomplete marker"):
-            self.publish(catalog)
-        self.assertEqual(lock.read_bytes(), b"foreign lock\n")
+        before_foreign_lock = snapshot_entry(self.home)
+        for dry_run in (True, False):
+            with self.subTest(foreign_lock_dry_run=dry_run):
+                with self.assertRaisesRegex(publisher.PublicationError, "foreign or incomplete marker"):
+                    self.publish(catalog, dry_run=dry_run)
+                self.assertEqual(snapshot_entry(self.home), before_foreign_lock)
         lock.unlink()
+
+        # Dangling/reparse lock is also rejected by dry-run without creating target or outputs.
+        dangling_target = self.root / "dryrun-must-not-create"
+        os.symlink(str(dangling_target), str(lock), target_is_directory=False)
+        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
+            self.publish(catalog, dry_run=True)
+        self.assertFalse(os.path.lexists(dangling_target))
+        self.assertFalse((self.home / RECEIPT_REL).exists())
+        lock.unlink()
+
+        # Directory in lock slot is rejected by dry-run too.
+        lock.mkdir()
+        with self.assertRaisesRegex(publisher.PublicationError, "not a regular file"):
+            self.publish(catalog, dry_run=True)
+        lock.rmdir()
 
         # Leftover staging workspace halts with manual-inspection diagnostic
         work = self.home / WORK_REL
@@ -1211,12 +1431,24 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
         self.assertEqual((work / "evidence.txt").read_bytes(), b"crash evidence\n")
         shutil.rmtree(work)
 
-        # Invalid receipts (including legacy marketplace schema) refused and preserved
+        # Invalid receipts (including legacy marketplace schema, uppercase names, duplicate JSON keys, cross-source dupes)
         receipt = self.home / RECEIPT_REL
         invalid_receipts = [
             b"{broken",
             canonical_json_bytes({"schema": 1, "sources": {}, "marketplace": "0" * 64}),
             canonical_json_bytes({"schema": True, "sources": {}}),
+            b'{"schema":1,"sources":{"a":{"digest":"' + b"0" * 64 + b'","links":{"agents":{"one":"skills/one"}}},"a":{"digest":"' + b"0" * 64 + b'","links":{"agents":{"two":"skills/two"}}}}}',
+            canonical_json_bytes({
+                "schema": 1,
+                "sources": {"Upper": {"digest": "0" * 64, "links": {"agents": {"one": "skills/one"}}}},
+            }),
+            canonical_json_bytes({
+                "schema": 1,
+                "sources": {
+                    "s1": {"digest": "0" * 64, "links": {"agents": {"one": "skills/one"}}},
+                    "s2": {"digest": "0" * 64, "links": {"claude": {"one": "skills/one"}}},
+                },
+            }),
             canonical_json_bytes({
                 "schema": 1,
                 "sources": {"ex": {"digest": "0" * 64, "links": {"agents": {"one": "skills/two"}}}},
@@ -1238,56 +1470,128 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
                     self.publish(catalog)
                 self.assertEqual(receipt.read_bytes(), data)
 
-    def test_multi_root_link_failure_and_receipt_failure_roll_back_cleanly(self):
+    def test_concurrent_binary_apply_serializes_under_writer_lock_preventing_stale_overwrite(self):
+        write_bytes(self.home / "bin/tool.exe", b"bin\n")
+        catalog = {"binaries": {"tool": {"executable": "bin/tool.exe"}}}
+
+        entered = threading.Event()
+        release = threading.Event()
+        errors_a = []
+        second_calls = []
+
+        class PausedRunner:
+            def run_stdout(self, executable, args):
+                entered.set()
+                release.wait(timeout=10)
+                return skill_bytes("tool", body="version-1\n")
+
+            def run_moshi_install(self, executable, stage, targets):
+                raise AssertionError("unexpected")
+
+        class ContendingRunner:
+            def run_stdout(self, executable, args):
+                second_calls.append(executable)
+                return skill_bytes("tool", body="version-2\n")
+
+            def run_moshi_install(self, executable, stage, targets):
+                raise AssertionError("unexpected")
+
+        def run_first():
+            try:
+                self.publish(catalog, runner=PausedRunner())
+            except BaseException as exc:
+                errors_a.append(exc)
+
+        worker = threading.Thread(target=run_first)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(timeout=10), "first publisher did not enter runner")
+            # Second overlapping apply MUST fail nonblocking immediately without running its binary.
+            with self.assertRaisesRegex(publisher.PublicationError, "another skill publisher"):
+                self.publish(catalog, runner=ContendingRunner())
+            self.assertEqual(second_calls, [])
+        finally:
+            release.set()
+            worker.join(timeout=10)
+        self.assertEqual(errors_a, [])
+        self.assertEqual(
+            (self.home / SOURCES_REL / "tool/skills/tool/SKILL.md").read_bytes(),
+            skill_bytes("tool", body="version-1\n"),
+        )
+
+    def test_multi_root_link_failure_retarget_rollback_probe_and_fresh_home_restoration(self):
         first_root, initial = self.simple_archive("first", "one")
         self.publish(initial)
         before = managed_snapshot(self.home)
 
-        # 1. Fail on creating the second target root's link ('claude') after 'agents' succeeded.
+        # 1. Fail on creating the second target root's link for 'two' without depending on internal staging layout.
         write_skill(first_root, "skills/two", "two")
         original_link = publisher._create_directory_link
+        two_calls = [0]
 
-        def fail_claude_two(link, target):
-            p = Path(link)
-            if p.name == "two" and p.parent.name == "claude":
-                raise OSError("injected claude link failure")
+        def fail_second_link_for_two(link, target):
+            if Path(link).name == "two":
+                two_calls[0] += 1
+                if two_calls[0] == 2:
+                    raise OSError("injected second-root link failure")
             return original_link(link, target)
 
-        with mock.patch.object(publisher, "_create_directory_link", side_effect=fail_claude_two):
+        with mock.patch.object(publisher, "_create_directory_link", side_effect=fail_second_link_for_two):
             with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
                 self.publish(initial)
+        self.assertEqual(two_calls[0], 2)
         self.assertEqual(managed_snapshot(self.home), before)
         self.assertFalse((self.home / WORK_REL).exists())
+        shutil.rmtree(first_root / "skills/two")
 
-        # 2. Fail on _write_receipt during a combined archive-update + binary-add transaction.
-        write_bytes(self.home / "bin/tool.exe", b"bin\n")
-        runner = FakeRunner(stdout_map={"tool.exe": skill_bytes("tool")})
-        combined = {
-            **initial,
-            "binaries": {"tool": {"executable": "bin/tool.exe"}},
-        }
+        # 2. Displacing/retargeting two existing directory links (agents + claude) from source A to B rolls back on receipt failure.
+        second_root, replacement = self.simple_archive("second", "one")
+        write_bytes(second_root / "skills/one/SKILL.md", skill_bytes("one", body="from second\n"))
         with mock.patch.object(
             publisher, "_write_receipt", side_effect=OSError("injected receipt failure")
         ):
             with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                self.publish(combined, runner=runner)
+                self.publish(replacement)
         self.assertEqual(managed_snapshot(self.home), before)
+        expected_target = os.path.normcase(str(self.home / SOURCES_REL / "first/skills/one"))
+        self.assertEqual(normalized_link_target(self.home / ".agents/skills/one"), expected_target)
+        self.assertEqual(normalized_link_target(self.home / ".claude/skills/one"), expected_target)
+        self.assertFalse(os.path.lexists(self.home / SOURCES_REL / "second"))
         self.assertFalse((self.home / WORK_REL).exists())
 
-        # 3. Missing symlink privilege during probe rolls back cleanly on fresh home.
+        # 3. Symlink privilege probe runs before ANY mutating transaction (content-only update AND retirement),
+        # while dry-run and unchanged no-op stay zero-write and succeed without probing.
+        with mock.patch.object(
+            publisher, "_create_directory_link", side_effect=OSError("privilege missing")
+        ):
+            self.assertEqual(self.publish(initial, dry_run=True).actions, ())
+            self.assertEqual(self.publish(initial).actions, ())
+            # Content-only update (zero link changes) must fail probe and preserve live outputs.
+            write_bytes(first_root / "skills/one/SKILL.md", skill_bytes("one", body="v2 content\n"))
+            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
+                self.publish(initial)
+            self.assertEqual(managed_snapshot(self.home), before)
+            # Retirement (zero link creations) must also fail probe and preserve live outputs.
+            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
+                self.publish({"archives": {}, "binaries": {}})
+            self.assertEqual(managed_snapshot(self.home), before)
+
+        # 4. Missing symlink privilege during probe on a FRESH home restores the ENTIRE fresh home cleanly
+        # (including newly created lock and store parent directories).
         fresh_home = self.root / "fresh-no-symlink"
         fresh_home.mkdir()
         fresh_src = fresh_home / "inputs/ex"
         write_skill(fresh_src, "skills/one", "one")
+        before_fresh = snapshot_entry(fresh_home)
         with mock.patch.object(
             publisher, "_create_directory_link", side_effect=OSError("privilege missing")
         ):
             with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
                 publisher.publish(fresh_home, {"archives": {"ex": {"directory": "inputs/ex"}}})
-        self.assertFalse((fresh_home / RECEIPT_REL).exists())
+        self.assertEqual(snapshot_entry(fresh_home), before_fresh)
+        self.assertFalse((fresh_home / ".local").exists())
         self.assertFalse((fresh_home / ".agents").exists())
         self.assertFalse((fresh_home / ".claude").exists())
-        self.assertFalse((fresh_home / WORK_REL).exists())
 
     def test_post_commit_cleanup_failure_preserves_committed_state_and_reports_success(self):
         root, catalog = self.simple_archive("example", "one")
@@ -1311,15 +1615,23 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
 
 
 class LocalBinaryRunnerSmokeTests(unittest.TestCase):
-    def test_local_runner_captures_utf8_crlf_errors_timeouts_and_quoted_unicode_paths(self):
+    def test_local_runner_through_publish_handles_utf8_invalid_utf8_errors_timeouts_and_moshi_sandbox(self):
+        if not SYMLINKS_AVAILABLE:
+            self.skipTest(SYMLINK_REASON)
         with tempfile.TemporaryDirectory(prefix="runner ' ‘quoted’ 雪 ") as temporary:
             root = Path(temporary)
+            home = root / "home ' 雪"
+            home.mkdir()
             script = root / "emit ' skill 雪.py"
             script.write_text(
                 "import sys, time\n"
                 "mode = sys.argv[1]\n"
                 "if mode == 'ok':\n"
-                "    sys.stdout.buffer.write('café\\r\\nline2\\r\\n'.encode('utf-8'))\n"
+                "    sys.stdout.buffer.write(\n"
+                "        '---\\nname: real-tool\\ndescription: Real UTF-8 café\\n---\\nline1\\r\\ncafé\\r\\n'.encode('utf-8')\n"
+                "    )\n"
+                "elif mode == 'bad-utf8':\n"
+                "    sys.stdout.buffer.write(b'---\\nname: real-tool\\ndescription: \\xff\\xfe\\n---\\n')\n"
                 "elif mode == 'fail':\n"
                 "    sys.stderr.write('boom stderr\\n')\n"
                 "    sys.exit(17)\n"
@@ -1327,36 +1639,80 @@ class LocalBinaryRunnerSmokeTests(unittest.TestCase):
                 "    time.sleep(5)\n",
                 encoding="utf-8",
             )
-            runner = publisher.LocalBinaryRunner(timeout=10.0)
-            out = runner.run_stdout(Path(sys.executable), [str(script), "ok"])
-            self.assertEqual(out, "café\r\nline2\r\n".encode("utf-8"))
+            # Place a thin executable wrapper inside user_home so publish() resolves it within anchor.
+            user_home = root / "user-home"
+            if os.name == "nt":
+                wrapper = user_home / "bin/real-tool.cmd"
+                write_bytes(
+                    wrapper,
+                    f'@"{sys.executable}" "{script}" %*\r\n'.encode("utf-8"),
+                )
+                exe_rel = "bin/real-tool.cmd"
+            else:
+                wrapper = user_home / "bin/real-tool"
+                write_bytes(
+                    wrapper,
+                    f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'.encode("utf-8"),
+                )
+                os.chmod(wrapper, 0o755)
+                exe_rel = "bin/real-tool"
 
-            with self.assertRaisesRegex(publisher.PublicationError, "status 17.*boom stderr"):
-                runner.run_stdout(Path(sys.executable), [str(script), "fail"])
+            def make_catalog(mode_arg):
+                return {
+                    "binaries": {
+                        "real-tool": {
+                            "executable": exe_rel,
+                            "args": [mode_arg],
+                        }
+                    }
+                }
 
-            fast_timeout = publisher.LocalBinaryRunner(timeout=0.3)
-            with self.assertRaisesRegex(publisher.PublicationError, "timed out"):
-                fast_timeout.run_stdout(Path(sys.executable), [str(script), "slow"])
-
-            # Verify run_moshi_install dynamically loads the configured generator module.
-            fake_gen = root / "generate_hooks.py"
-            fake_gen.write_text(
-                "from pathlib import Path\n"
-                "def generate(exe, stage, targets='default'):\n"
-                "    (Path(stage) / 'observed.txt').write_text(f'{exe}|{targets}', encoding='utf-8')\n",
-                encoding="utf-8",
+            # 1. Valid UTF-8 + CRLF publishes cleanly through real LocalBinaryRunner.
+            report = publisher.publish(
+                home,
+                make_catalog("ok"),
+                user_home=user_home,
+                runner=publisher.LocalBinaryRunner(timeout=10.0),
             )
-            stage = root / "stage"
-            stage.mkdir()
-            moshi_runner = publisher.LocalBinaryRunner(moshi_generator_path=fake_gen)
-            fake_exe = root / "moshi-hook.exe"
-            moshi_runner.run_moshi_install(fake_exe, stage, ("claude", "codex"))
+            self.assertEqual(dict(report.sources), {"real-tool": ("real-tool",)})
+            published = (home / SOURCES_REL / "real-tool/skills/real-tool/SKILL.md").read_bytes()
             self.assertEqual(
-                (stage / "observed.txt").read_text("utf-8"),
-                f"{fake_exe}|claude,codex",
+                published,
+                "---\nname: real-tool\ndescription: Real UTF-8 café\n---\nline1\r\ncafé\r\n".encode("utf-8"),
             )
+            before = managed_snapshot(home)
 
-            # Verify default LocalBinaryRunner loads the real repo generate_hooks.py sandbox.
+            # 2. Invalid UTF-8 emitted by real subprocess is refused and preserves prior outputs.
+            with self.assertRaisesRegex(publisher.PublicationError, "UTF-8"):
+                publisher.publish(
+                    home,
+                    make_catalog("bad-utf8"),
+                    user_home=user_home,
+                    runner=publisher.LocalBinaryRunner(timeout=10.0),
+                )
+            self.assertEqual(managed_snapshot(home), before)
+
+            # 3. Non-zero exit and timeout are refused and preserve prior outputs.
+            with self.assertRaisesRegex(publisher.PublicationError, "status 17.*boom stderr"):
+                publisher.publish(
+                    home,
+                    make_catalog("fail"),
+                    user_home=user_home,
+                    runner=publisher.LocalBinaryRunner(timeout=10.0),
+                )
+            self.assertEqual(managed_snapshot(home), before)
+
+            with self.assertRaisesRegex(publisher.PublicationError, "timed out"):
+                publisher.publish(
+                    home,
+                    make_catalog("slow"),
+                    user_home=user_home,
+                    runner=publisher.LocalBinaryRunner(timeout=0.3),
+                )
+            self.assertEqual(managed_snapshot(home), before)
+
+            # 4. Default LocalBinaryRunner loads the authoritative repo generate_hooks.py sandbox.
+            fake_exe = root / "moshi-hook.exe"
             real_stage = root / "real-moshi-stage"
             real_stage.mkdir()
             observed_calls = []
@@ -1543,10 +1899,12 @@ class RepositoryDeclarationTests(unittest.TestCase):
                 shutil.copytree(static_src / name, dest)
                 static_snapshots[name] = snapshot_entry(dest)
 
-            # Populate Matt Pocock v1.3.1 fixture
+            # Populate Matt Pocock fixture (including upstream root AGENTS.md -> CLAUDE.md alias symlink).
             matt_root = home / ".local/share/llm-agents/plugins/mattpocock-skills"
             write_bytes(matt_root / ".claude-plugin/plugin.json", manifest_bytes)
             write_bytes(matt_root / "LICENSE", b"Matt MIT\n")
+            write_bytes(matt_root / "CLAUDE.md", b"# Upstream instructions\n")
+            os.symlink("CLAUDE.md", str(matt_root / "AGENTS.md"))
             for relative in upstream["skills"]:
                 write_skill(matt_root, relative)
             write_skill(matt_root, "skills/in-progress/draft", "draft")
@@ -1576,11 +1934,12 @@ class RepositoryDeclarationTests(unittest.TestCase):
                 stdout_map={"herdr-core.exe": hc_manual},
                 moshi_handler=moshi_emit,
             )
+            expected_reserved = tuple(sorted({"herdr", *static_names}))
 
             report = publisher.publish(
                 home,
                 self.catalog_path,
-                reserved_names=publisher._repository_reserved_names(REPO_ROOT),
+                reserved_names=expected_reserved,
                 user_home=user_home,
                 env={"LOCALAPPDATA": str(local_app)},
                 runner=runner,
@@ -1601,7 +1960,7 @@ class RepositoryDeclarationTests(unittest.TestCase):
             report_with_moshi = publisher.publish(
                 home,
                 self.catalog_path,
-                reserved_names=publisher._repository_reserved_names(REPO_ROOT),
+                reserved_names=expected_reserved,
                 user_home=user_home,
                 env={"LOCALAPPDATA": str(local_app)},
                 runner=runner,
@@ -1655,6 +2014,7 @@ class RepositoryDeclarationTests(unittest.TestCase):
         }
         self.assertIn("manage_skills.py", ignored)
         self.assertIn(".local/share/llm-agents/skill-store/", ignored)
+        self.assertIn("unified-agent-skills-spec.md", ignored)
         for retired in (
             ".config/claude-code-chezmoi/generated-skills/",
             ".config/claude-code-chezmoi/.claude-plugin/marketplace.json",
@@ -1683,96 +2043,19 @@ class RepositoryDeclarationTests(unittest.TestCase):
             self.assertIn(fragment, body)
 
 
-def _isolated_chezmoi_env(destination, root):
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CHEZMOI_")}
-    env.update(
-        {
-            "HOME": str(destination),
-            "USERPROFILE": str(destination),
-            "XDG_CONFIG_HOME": str(root / "xdg-config"),
-            "XDG_CACHE_HOME": str(root / "xdg-cache"),
-            "XDG_DATA_HOME": str(root / "xdg-data"),
-            "XDG_STATE_HOME": str(root / "xdg-state"),
-            "APPDATA": str(root / "appdata"),
-            "LOCALAPPDATA": str(root / "localappdata"),
-        }
-    )
-    return env
-
-
-def _render_claude_and_hook(root, *, home_dir, dest_dir, source_dir, os_name="windows"):
-    templates = source_dir / ".chezmoitemplates"
-    templates.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(REPO_ROOT / ".chezmoitemplates/moshi", templates / "moshi", dirs_exist_ok=True)
-    (templates / "claude-settings").write_text(
-        (REPO_ROOT / "dot_claude/settings.json.tmpl").read_text("utf-8"),
-        encoding="utf-8",
-    )
-    (templates / "skills-hook").write_text(
-        (REPO_ROOT / ".chezmoiscripts/run_after_agent-skills.ps1.tmpl").read_text("utf-8"),
-        encoding="utf-8",
-    )
-    config = root / "config.json"
-    config.write_text("{}", encoding="utf-8")
-    bundle = (
-        '{"settings": {{ includeTemplate "claude-settings" . | toJson }},'
-        '"hook": {{ includeTemplate "skills-hook" . | toJson }}}'
-    )
-    override = {
-        "chezmoi": {
-            "os": os_name,
-            "homeDir": str(home_dir),
-            "destDir": str(dest_dir),
-            "sourceDir": str(source_dir),
-        }
-    }
-    result = subprocess.run(
-        [
-            CHEZMOI,
-            "execute-template",
-            "--config", str(config),
-            "--config-format", "json",
-            "--source", str(source_dir),
-            "--destination", str(dest_dir),
-            "--persistent-state", str(root / "state.boltdb"),
-            "--cache", str(root / "cache"),
-            "--override-data", json.dumps(override),
-            "--refresh-externals=never",
-            "--no-tty",
-            "--no-pager",
-        ],
-        input=bundle,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        cwd=root,
-        env=_isolated_chezmoi_env(home_dir, root),
-        timeout=30,
-        check=True,
-    )
-    return json.loads(result.stdout)
-
-
 @unittest.skipUnless(CHEZMOI, "chezmoi is not on PATH; template rendering requires it")
 class TemplateAndHookExecutionTests(unittest.TestCase):
     def test_claude_settings_enables_only_static_user_mcps_and_hook_is_windows_only(self):
-        with tempfile.TemporaryDirectory(prefix="skills-template-render-") as temporary:
-            root = Path(temporary)
-            home_dir = root / "home"
-            source_dir = root / "source"
-            home_dir.mkdir()
-            rendered_win = _render_claude_and_hook(
-                root, home_dir=home_dir, dest_dir=home_dir, source_dir=source_dir, os_name="windows"
-            )
-            settings = json.loads(rendered_win["settings"])
-            self.assertEqual(settings["enabledPlugins"], {"user-mcps@chezmoi": True})
-            self.assertIn("FromBase64String", rendered_win["hook"])
-            self.assertNotIn("Get-Command python", rendered_win["hook"])
+        settings = json.loads(
+            llm_test_support.render_template("dot_claude/settings.json.tmpl")
+        )
+        self.assertEqual(settings["enabledPlugins"], {"user-mcps@chezmoi": True})
 
-            rendered_linux = _render_claude_and_hook(
-                root, home_dir=home_dir, dest_dir=home_dir, source_dir=source_dir, os_name="linux"
-            )
-            self.assertEqual(rendered_linux["hook"].strip(), "")
+        rendered_linux = llm_test_support.render_template(
+            ".chezmoiscripts/run_after_agent-skills.ps1.tmpl",
+            extra_data={"chezmoi": {"os": "linux"}},
+        )
+        self.assertEqual(rendered_linux.strip(), "")
 
     @unittest.skipUnless(POWERSHELL, "PowerShell is not on PATH; hook execution requires it")
     def test_unified_hook_transports_quoted_non_ascii_paths_and_handles_errors(self):
@@ -1783,11 +2066,14 @@ class TemplateAndHookExecutionTests(unittest.TestCase):
             source_dir = root / "source ' ‘quoted’ 雪"
             user_home.mkdir()
             dest_home.mkdir()
-            rendered = _render_claude_and_hook(
-                root, home_dir=user_home, dest_dir=dest_home, source_dir=source_dir
+            rendered_hook = llm_test_support.render_template(
+                ".chezmoiscripts/run_after_agent-skills.ps1.tmpl",
+                home=user_home,
+                dest_dir=dest_home,
+                source_dir=source_dir,
             )
             hook_script = root / "run_after_agent-skills.ps1"
-            hook_script.write_text(rendered["hook"], encoding="utf-8")
+            hook_script.write_text(rendered_hook, encoding="utf-8")
 
             spy = root / "python spy.ps1"
             spy.write_text(
@@ -1798,10 +2084,20 @@ class TemplateAndHookExecutionTests(unittest.TestCase):
             )
             spy_output = root / "spy-args.json"
 
-            def run_hook(*extra_args, exit_code=0):
+            # Put a decoy python on PATH to prove the hook never falls back to unmanaged PATH Python.
+            decoy_bin = root / "decoy-path"
+            decoy_bin.mkdir()
+            decoy_marker = root / "decoy-ran.txt"
+            (decoy_bin / "python.cmd").write_text(
+                f'@echo decoy > "{decoy_marker}"\r\n', encoding="utf-8"
+            )
+
+            def run_hook(*extra_args, exit_code=0, prepend_path=None):
                 env = os.environ.copy()
                 env["SPY_OUTPUT"] = str(spy_output)
                 env["SPY_EXIT"] = str(exit_code)
+                if prepend_path is not None:
+                    env["PATH"] = f"{prepend_path}{os.pathsep}{env.get('PATH', '')}"
                 return subprocess.run(
                     [
                         POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive",
@@ -1812,7 +2108,7 @@ class TemplateAndHookExecutionTests(unittest.TestCase):
                     cwd=root, env=env, timeout=30, check=False,
                 )
 
-            # 1. Default Base64-encoded destDir, homeDir, and sourceDir transport cleanly.
+            # 1. Default encoded destDir, homeDir, and sourceDir transport verbatim with quotes and Unicode.
             res = run_hook("-PythonExecutable", spy, "-DryRun")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
@@ -1827,11 +2123,12 @@ class TemplateAndHookExecutionTests(unittest.TestCase):
             )
             spy_output.unlink()
 
-            # 2. Missing default managed Scoop Python fails without executing anything.
-            missing = run_hook()
+            # 2. Missing default managed Scoop Python fails without falling back to PATH Python.
+            missing = run_hook(prepend_path=decoy_bin)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("Managed Python is missing", missing.stderr)
             self.assertFalse(spy_output.exists())
+            self.assertFalse(decoy_marker.exists())
 
             # 3. Non-zero exit code from publisher propagates cleanly.
             failed = run_hook("-PythonExecutable", spy, exit_code=23)
