@@ -406,6 +406,59 @@ properties:
         GetScript: |
           @{ Result = if (Test-Path -LiteralPath "$env:USERPROFILE\scoop\apps\herdr-app\current\herdr-app.exe" -PathType Leaf) { 'Installed' } else { 'NotInstalled' } }
 
+    # Native Windows Moshi. The installer normally downgrades a failed service
+    # install to a warning; request the binary only, then register explicitly.
+    # The Windows service install command writes MoshiHook (REG_SZ) in HKCU Run.
+    - resource: PSDscResources/Script
+      id: MoshiHook
+      directives:
+        description: Install native Moshi and register it at logon for the current user
+        allowPrerelease: true
+        securityContext: current
+      settings:
+        TestScript: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Moshi Hook\bin\moshi-hook.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
+          $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          $expected = '"{0}" serve' -f $exe
+          $null -ne $run -and $expected.Equals($run.GetValue('MoshiHook')) -and $run.GetValueKind('MoshiHook') -eq 'String'
+        SetScript: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Moshi Hook\bin\moshi-hook.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            $installer = Join-Path ([IO.Path]::GetTempPath()) ("moshi-install-{0}.ps1" -f [guid]::NewGuid())
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri 'https://getmoshi.app/install.ps1' -OutFile $installer
+              & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command {
+                param($path)
+                $ErrorActionPreference = 'Stop'
+                $PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing'] = $true
+                & $path -Cdn 'https://cdn.getmoshi.app' -InstallDir '' -SkipService
+              } -Args $installer | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Moshi installer failed (exit $LASTEXITCODE)." }
+              if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Moshi installer did not create '$exe'." }
+            } finally {
+              Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          function Test-MoshiLogon {
+            $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+            $expected = '"{0}" serve' -f $exe
+            $null -ne $run -and $expected.Equals($run.GetValue('MoshiHook')) -and $run.GetValueKind('MoshiHook') -eq 'String'
+          }
+          if (Test-MoshiLogon) { return }
+          & $exe service install | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Moshi service install failed (exit $LASTEXITCODE)." }
+          if (-not (Test-MoshiLogon)) { throw "Moshi service install did not register the expected HKCU logon command for '$exe'." }
+        GetScript: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Moshi Hook\bin\moshi-hook.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return @{ Result = 'NotInstalled' } }
+          $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          $expected = '"{0}" serve' -f $exe
+          $registered = $null -ne $run -and $expected.Equals($run.GetValue('MoshiHook')) -and $run.GetValueKind('MoshiHook') -eq 'String'
+          @{ Result = if ($registered) { 'Registered' } else { 'LogonRegistrationNeeded' } }
+
     # OpenCode 2 — opencode.json registers copilotd, DeepSeek, and Magpie models
     # and the shared MCP servers; HerdR's generated V2 plugin registration is
     # composed into cli.json by run_onchange_herdr-integrations.ps1.tmpl.

@@ -390,6 +390,7 @@ class CredentialApplyTests(unittest.TestCase):
             (HELPER, "dot_config/llm/credentials.ps1"),
             (HOOK, ".chezmoiscripts/run_before_llm-credentials.ps1.tmpl"),
             (EXTRACTION, ".chezmoitemplates/llm/credential-values.json.tmpl"),
+            (ROOT / ".chezmoitemplates/credentials/private-child.ps1.tmpl", ".chezmoitemplates/credentials/private-child.ps1.tmpl"),
         ]:
             target = self.source / relative
             target.parent.mkdir(parents=True, exist_ok=True)

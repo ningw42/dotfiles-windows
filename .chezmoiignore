@@ -7,6 +7,11 @@ manage_skills.py
 render_llm_config.py
 # Machine/user-bound ciphertext is published by the credential hook, not a source.
 .config/llm/store/
+# Host-local ownership hashes for the generated Moshi hook files.
+.local/share/chezmoi-moshi/
+# Moshi owns native identity, DPAPI credentials and runtime state here.
+# Its user settings at .config/moshi/config.toml are managed separately.
+AppData/Local/Moshi/
 secrets.yaml
 secrets.yaml.age
 docs/

@@ -1,0 +1,25 @@
+# Chezmoi owns this whole file. Pairing credentials and runtime state belong to Moshi.
+[gateway]
+auto_update = "auto"
+inline_visuals = true
+listen = "127.0.0.1:24543"
+allow_other_users = false
+allowed_hosts = []
+allowed_origins = []
+files_roots = []
+files_exclude = "default"
+proxy = "env"
+
+# Keep the normal Windows discovery, usage and notification behavior.
+always_on_discovery = true
+scan_ports = "all"
+agent_usage_collection = true
+agent_cost_collection = true
+host_metrics = true
+git_background_fetch = false
+mute_push = false
+suppress_nested_agent_push = false
+suppress_push_without_mux = true
+
+[rex]
+server = "default"

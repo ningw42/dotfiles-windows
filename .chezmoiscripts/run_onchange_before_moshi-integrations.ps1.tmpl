@@ -1,0 +1,23 @@
+{{- if and (eq .chezmoi.os "windows") (eq .chezmoi.destDir .chezmoi.homeDir) -}}
+{{- with $exe := includeTemplate "moshi/executable" . -}}
+{{- $hooks := dict -}}
+{{- range $target := list "claude" "codex" -}}
+  {{- $_ := set $hooks $target (includeTemplate "moshi/hooks" (dict "executable" $exe "target" $target) | mustFromJson) -}}
+{{- end -}}
+# Moshi version: {{ output $exe "version" | trim }}
+# Publisher: {{ include ".chezmoitemplates/moshi/generate_hooks.py" | sha256sum }}
+# Encode paths as data (PowerShell treats smart quotes as delimiters). Pipe the
+# expanded declarations so the Windows command-line limit doesn't constrain them.
+param(
+    [string]$PythonExecutable = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ printf "%s/scoop/apps/python/current/python.exe" ($.chezmoi.homeDir | replace "\\" "/") | b64enc }}')))
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+    throw "Managed Python is missing at '$PythonExecutable'; provision Python 3.11+ before generating Moshi integrations."
+}
+$publisher = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ joinPath $.chezmoi.sourceDir ".chezmoitemplates/moshi/generate_hooks.py" | replace "\\" "/" | b64enc }}'))
+'{{ dict "exe" $exe "home" $.chezmoi.destDir "hooks" $hooks | mustToJson | b64enc }}' | & $PythonExecutable -I -B -X utf8 $publisher
+if ($LASTEXITCODE -ne 0) { throw 'Moshi agent integration generation failed. See the diagnostic above.' }
+{{ end -}}
+{{ end -}}

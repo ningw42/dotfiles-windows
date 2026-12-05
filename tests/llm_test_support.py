@@ -16,11 +16,13 @@ POWERSHELL = shutil.which("pwsh")
 def prepare_source(source):
     """Copy only public rendering dependencies; the age store is deliberately absent."""
     shutil.copytree(REPO_ROOT / ".chezmoidata", source / ".chezmoidata", dirs_exist_ok=True)
-    shutil.copytree(REPO_ROOT / ".chezmoitemplates/llm", source / ".chezmoitemplates/llm", dirs_exist_ok=True)
+    for name in ("credentials", "llm", "moshi"):
+        path = Path(".chezmoitemplates") / name
+        shutil.copytree(REPO_ROOT / path, source / path, dirs_exist_ok=True)
     shutil.copyfile(REPO_ROOT / "render_llm_config.py", source / "render_llm_config.py")
 
 
-def render_template(path, *, home="C:/Users/fixture", text=None, extra_data=None):
+def render_template(path, *, home="C:/Users/fixture", text=None, extra_data=None, local_app_data=None):
     import json
 
     if not CHEZMOI:
@@ -47,7 +49,10 @@ def render_template(path, *, home="C:/Users/fixture", text=None, extra_data=None
             input=text if text is not None else (REPO_ROOT / path).read_text("utf-8"),
             capture_output=True, text=True, encoding="utf-8", timeout=30,
             cwd=root,
-            env={key: value for key, value in os.environ.items() if not key.upper().startswith("CHEZMOI_")},
+            env={
+                **{k: v for k, v in os.environ.items() if not k.upper().startswith("CHEZMOI_")},
+                "LOCALAPPDATA": str(local_app_data or root / "localappdata"),
+            },
         )
         if result.returncode:
             raise AssertionError(f"Template rendering failed: {result.stderr}")

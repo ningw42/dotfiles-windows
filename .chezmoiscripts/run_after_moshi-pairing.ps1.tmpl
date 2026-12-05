@@ -1,0 +1,71 @@
+{{- /* Never operate on the Windows host for a scratch chezmoi destination. */ -}}
+{{- if and (eq .chezmoi.os "windows") (eq .chezmoi.destDir .chezmoi.homeDir) -}}
+#requires -Version 7.3
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+{{ includeTemplate "credentials/private-child.ps1.tmpl" . }}
+
+function Invoke-Moshi([string[]]$Arguments, [hashtable]$Environment = @{}) {
+    Invoke-PrivateChild $moshi $Arguments '' -StripPrefixes 'MOSHI_' -Environment $Environment
+}
+
+# A null endpoint means the host is already paired. Malformed or ambiguous
+# status is an error, never a request to decrypt a token.
+function Get-MoshiPairingEndpoint {
+    $raw = Invoke-Moshi @('status', '--json')
+    $options = [Text.Json.Nodes.JsonNodeOptions]@{ PropertyNameCaseInsensitive = $true }
+    $status = [Text.Json.Nodes.JsonNode]::Parse($raw, $options).AsObject()
+    $paired = $status['paired'].GetValue[bool]()
+    $hostId = $status['hostId']?.GetValue[string]()
+    if ($null -ne $status['error']) { throw 'Status reports an error.' }
+    if ($paired) {
+        if ([string]::IsNullOrWhiteSpace($hostId)) { throw 'Missing host ID.' }
+        return $null
+    }
+    # v0.4.73 can report paired:false for unreadable/malformed host.json.
+    # Never replace that identity, even when no hostId is reported.
+    if ($null -ne $hostId -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Moshi/host.json'))) {
+        throw 'Inconsistent local host identity.'
+    }
+    $uri = [Uri]::new($status['baseUrl'].GetValue[string](), [UriKind]::Absolute)
+    # Check the canonical scheme and authority (including credentials and port),
+    # not the API version path. Compare ordinally, not by linguistic equivalence.
+    if (-not $uri.IsWellFormedOriginalString() -or $uri.Query -or $uri.Fragment -or
+        -not $uri.GetLeftPart([UriPartial]::Authority).Equals('https://api.getmoshi.app', [StringComparison]::Ordinal)) {
+        throw 'Unexpected registration endpoint.'
+    }
+    return $uri.AbsoluteUri
+}
+
+try {
+    $failure = 'Moshi Hook executable lookup failed.'
+    $moshi = Join-Path $env:LOCALAPPDATA 'Programs/Moshi Hook/bin/moshi-hook.exe'
+    if (-not [IO.File]::Exists($moshi)) {
+        [Console]::WriteLine('Moshi Hook is not installed; pairing skipped. Run winget configure -f configuration.dsc.yaml, then re-run chezmoi apply.')
+        return
+    }
+    $failure = 'Moshi local status failed or returned an unrecognized response; no pairing attempted.'
+    $endpoint = Get-MoshiPairingEndpoint
+    if ($null -eq $endpoint) { return }
+
+    $failure = 'Moshi pairing token extraction failed; check the age identity and optional moshi_pairing_token string.'
+    $extraction = ConvertFrom-Utf8Base64 '{{ include ".chezmoitemplates/moshi/pairing-token.tmpl" | b64enc }}'
+    $raw = Invoke-PrivateExtraction $extraction -StripPrefixes 'MOSHI_'
+    $token = [Text.Json.Nodes.JsonNode]::Parse($raw)?.GetValue[string]()
+    if ([string]::IsNullOrEmpty($token)) {
+        [Console]::WriteLine('Moshi host is unpaired; pairing skipped because moshi_pairing_token is not set in secrets.yaml.age.')
+        return
+    }
+    $failure = 'Moshi pairing failed or timed out. Check the pairing token; no child output was logged.'
+    # 'pair' owns Moshi's native DPAPI store (host secret AND pairing token).
+    # Do not publish, cache or copy the token in any chezmoi-managed store.
+    # Use the validated base URL for the credential-bearing call as well.
+    $null = Invoke-Moshi @('pair') -Environment @{ MOSHI_API_BASE = $endpoint; MOSHI_PAIRING_TOKEN = $token }
+    $failure = 'Moshi pair returned success but local pairing could not be confirmed.'
+    if ($null -ne (Get-MoshiPairingEndpoint)) { throw 'Pairing was not confirmed.' }
+} catch {
+    [Console]::Error.WriteLine($failure)
+    exit 1
+}
+{{ end -}}

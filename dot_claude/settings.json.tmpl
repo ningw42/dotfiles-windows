@@ -1,5 +1,10 @@
+{{- $moshi := includeTemplate "moshi/executable" . -}}
+{{- $moshiHooks := includeTemplate "moshi/hooks" (dict "executable" $moshi "target" "claude") | mustFromJson -}}
 {
   "env": {
+    {{- if $moshi }}
+    "CLAUDE_CODE_PLUGIN_DIRS": {{ printf "%s/.claude/moshi-plugin" (.chezmoi.homeDir | replace "\\" "/") | toJson }},
+    {{- end }}
     "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1",
     "DISABLE_TELEMETRY": "1",
     "DISABLE_AUTOUPDATER": "1",
@@ -36,7 +41,9 @@
             "timeout": 10
           }
         ]
-      }
+      }{{- range index $moshiHooks "SessionStart" }},
+      {{ . | mustToPrettyJson | indent 6 | trim }}
+      {{- end }}
     ],
     "PreToolUse": [
       {
@@ -58,7 +65,9 @@
             "timeout": 10
           }
         ]
-      }
+      }{{- range index $moshiHooks "PreToolUse" }},
+      {{ . | mustToPrettyJson | indent 6 | trim }}
+      {{- end }}
     ],
     "Notification": [
       {
@@ -70,8 +79,12 @@
             "timeout": 10
           }
         ]
-      }
-    ]
+      }{{- range index $moshiHooks "Notification" }},
+      {{ . | mustToPrettyJson | indent 6 | trim }}
+      {{- end }}
+    ]{{- range $event, $groups := omit $moshiHooks "SessionStart" "PreToolUse" "Notification" }},
+    {{ $event | toJson }}: {{ $groups | mustToPrettyJson | indent 4 | trim }}
+    {{- end }}
   },
   "includeCoAuthoredBy": false,
   "statusLine": {

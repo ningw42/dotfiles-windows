@@ -2556,6 +2556,7 @@ def render_claude_and_wrapper(root, data):
     config = root / "config.json"
     config.write_text("{}", encoding="utf-8")
     (source / ".chezmoidata.json").write_text(json.dumps(data), encoding="utf-8")
+    shutil.copytree(REPO_ROOT / ".chezmoitemplates/moshi", templates / "moshi", dirs_exist_ok=True)
     (templates / "claude-settings").write_text(
         (REPO_ROOT / "dot_claude/settings.json.tmpl").read_text("utf-8"),
         encoding="utf-8",

@@ -1,0 +1,5 @@
+{{- $local := env "LOCALAPPDATA" -}}
+{{- if and (eq .chezmoi.os "windows") (osIsAbs $local) -}}
+  {{- $exe := joinPath $local "Programs" "Moshi Hook" "bin" "moshi-hook.exe" -}}
+  {{- with stat $exe -}}{{- if eq .type "file" -}}{{ $exe }}{{- end -}}{{- end -}}
+{{- end -}}

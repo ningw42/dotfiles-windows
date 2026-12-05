@@ -1,0 +1,10 @@
+{{- /* Literal stdin for the apply-time extraction child; never includeTemplate this. */ -}}
+{{- $secrets := include "secrets.yaml.age" | decrypt | fromYaml -}}
+{{- if not (kindIs "map" $secrets) -}}{{ fail "Invalid credential document." }}{{- end -}}
+{{- if hasKey $secrets "moshi_pairing_token" -}}
+{{- $token := index $secrets "moshi_pairing_token" -}}
+{{- if not (kindIs "string" $token) -}}{{ fail "Invalid Moshi pairing token." }}{{- end -}}
+{{- /* Opaque HTTP bearer credential; don't guess a vendor prefix or trim a malformed value. */ -}}
+{{- if and $token (not (regexMatch `^[A-Za-z0-9._~+/-]+=*$` $token)) -}}{{ fail "Invalid Moshi pairing token." }}{{- end -}}
+{{- $token | toJson -}}
+{{- else -}}null{{- end -}}

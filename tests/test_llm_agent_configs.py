@@ -1,10 +1,8 @@
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
-import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -90,36 +88,9 @@ class CodexProviderRoutingTests(unittest.TestCase):
 @unittest.skipUnless(CHEZMOI, "chezmoi is required for real template rendering")
 class ClaudeConfigTests(unittest.TestCase):
     def test_subscription_auth_and_model_effort(self):
-        with tempfile.TemporaryDirectory(prefix="claude-config-render-") as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            home = root / "home"
-            home.mkdir()
-            config = root / "chezmoi.json"
-            config.write_text("{}", encoding="utf-8")
-            result = subprocess.run(
-                [
-                    CHEZMOI, "execute-template", "--config", str(config),
-                    "--source", str(source), "--destination", str(home),
-                    "--persistent-state", str(root / "state.boltdb"),
-                    "--cache", str(root / "cache"), "--no-tty", "--no-pager",
-                    "--refresh-externals=never", "--override-data",
-                    json.dumps({
-                        "chezmoi": {"homeDir": str(home)},
-                        "agent_skills": {"sources": {}},
-                    }),
-                ],
-                input=(REPO_ROOT / "dot_claude/settings.json.tmpl").read_text("utf-8"),
-                capture_output=True, text=True, encoding="utf-8", timeout=30,
-                env={
-                    key: value for key, value in os.environ.items()
-                    if not key.upper().startswith("CHEZMOI_")
-                },
-                cwd=root,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            settings = json.loads(result.stdout)
+        settings = json.loads(render_template(
+            "dot_claude/settings.json.tmpl", extra_data={"agent_skills": {"sources": {}}},
+        ))
 
         self.assertNotIn("apiKeyHelper", settings)
         for key in (

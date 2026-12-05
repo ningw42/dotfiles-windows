@@ -1,0 +1,25 @@
+{{- $hooks := dict -}}
+{{- if .executable -}}
+  {{- $command := printf "cmd.exe /d /c call \"%s\" %s-hook" .executable .target -}}
+  {{- $handler := dict "type" "command" "command" $command -}}
+  {{- if eq .target "claude" -}}
+    {{- $async := list (merge (dict "async" true "shell" "powershell") $handler) -}}
+    {{- $sync := list (merge (dict "async" false "shell" "powershell") $handler) -}}
+    {{- $background := list (dict "hooks" $async) -}}
+    {{- $questions := list (dict "matcher" "AskUserQuestion" "hooks" $async) (dict "matcher" "ExitPlanMode" "hooks" $async) -}}
+    {{- $hooks = dict
+      "Notification"      (list (dict "matcher" "permission_prompt" "hooks" $async))
+      "PermissionRequest" (list (dict "hooks" $sync))
+      "PostToolUse"       $questions
+      "PreToolUse"        $questions
+      "SessionEnd"        $background
+      "SessionStart"      $background
+      "Stop"              $background
+      "UserPromptSubmit"  $background -}}
+  {{- else if eq .target "codex" -}}
+    {{- range list "PermissionRequest" "SessionStart" "Stop" "UserPromptSubmit" -}}
+      {{- $_ := set $hooks . (list (dict "hooks" (list $handler))) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $hooks | mustToJson -}}

@@ -9,9 +9,11 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
-import sys
 
-from llm_test_support import prepare_source
+if __package__:
+    from .llm_test_support import render_template
+else:  # unittest discover -s tests imports this module at top level
+    from llm_test_support import render_template
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -23,95 +25,59 @@ RTK = shutil.which("rtk")
 @unittest.skipUnless(CHEZMOI, "chezmoi is required for real template rendering")
 class CodexRtkConfigTests(unittest.TestCase):
     def test_native_rewrite_hook_is_trusted_without_changing_auth_or_herdr(self):
-        with tempfile.TemporaryDirectory(prefix="codex rtk render ") as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            prepare_source(source)
-            home = root / "home with spaces"
-            home.mkdir()
-            config = root / "chezmoi.json"
-            config.write_text("{}", encoding="utf-8")
-            rendered = {}
-            for name in ("hooks.json", "config.toml"):
-                result = subprocess.run(
-                    [
-                        CHEZMOI, "execute-template", "--config", str(config),
-                        "--source", str(source), "--destination", str(home),
-                        "--persistent-state", str(root / "state.boltdb"),
-                        "--cache", str(root / "cache"), "--no-tty", "--no-pager",
-                        "--refresh-externals=never", "--override-data",
-                        json.dumps({
-                            "chezmoi": {"homeDir": str(home), "destDir": str(home)},
-                            "llm_python": sys.executable,
-                            "llm_pwsh": POWERSHELL or "C:/Program Files/PowerShell/7/pwsh.exe",
-                        }),
-                    ],
-                    input=(REPO_ROOT / "dot_codex" / f"{name}.tmpl").read_text(
-                        encoding="utf-8"
-                    ),
-                    capture_output=True, text=True, encoding="utf-8", timeout=30,
-                    env={
-                        key: value for key, value in os.environ.items()
-                        if not key.upper().startswith("CHEZMOI_")
-                    },
-                    cwd=root,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                rendered[name] = result.stdout
-
-            hooks = json.loads(rendered["hooks.json"])["hooks"]
-            settings = tomllib.loads(rendered["config.toml"])
-            self.assertEqual(set(hooks), {"SessionStart", "PreToolUse"})
-            group = hooks["PreToolUse"][0]
-            self.assertEqual(group, {
-                "matcher": "Bash",
-                "hooks": [{"type": "command", "command": "rtk hook codex"}],
-            })
-            # Match Codex/Nix's normalized definition, not the input JSON bytes.
-            handler = group["hooks"][0]
-            normalized = {
-                "event_name": "pre_tool_use",
-                "matcher": group["matcher"],
-                "hooks": [{
-                    "async": handler.get("async", False),
-                    "command": handler["command"],
-                    "timeout": handler.get("timeout", 600),
-                    "type": handler["type"],
-                }],
-            }
-            digest = hashlib.sha256(json.dumps(
-                normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8")).hexdigest()
-            hook_path = str(home / ".codex" / "hooks.json")
-            trust = settings["hooks"]["state"]
-            self.assertEqual(
-                trust[f"{hook_path}:pre_tool_use:0:0"]["trusted_hash"],
-                f"sha256:{digest}",
-            )
-            self.assertEqual(len(trust), 2)
-            self.assertEqual(
-                trust[f"{hook_path}:session_start:0:0"]["trusted_hash"],
-                "sha256:06548a65d143720b4561305061a21564fd877484854338649a2f447e27994852",
-            )
-            # The trust hash is tied to this reviewed definition, not merely
-            # the script filename. Changes require a new native hooks/list hash.
-            self.assertEqual(hooks["SessionStart"], [{
-                "hooks": [{
-                    "type": "command",
-                    "command": (
-                        "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass "
-                        f'-File "{home.as_posix()}/.codex/herdr-agent-state.ps1" session'
-                    ),
-                    "timeout": 10,
-                }],
-            }])
-            self.assertTrue(settings["features"]["hooks"])
-            self.assertEqual(settings["model_provider"], "copilotd")
-            self.assertEqual(
-                settings["model_providers"]["copilotd"]["auth"]["args"][-1],
-                "copilotd",
-            )
+        home = Path("C:/Users/home with spaces")
+        hooks = json.loads(render_template("dot_codex/hooks.json.tmpl", home=str(home)))["hooks"]
+        settings = tomllib.loads(render_template("dot_codex/config.toml.tmpl", home=str(home)))
+        self.assertEqual(set(hooks), {"SessionStart", "PreToolUse"})
+        group = hooks["PreToolUse"][0]
+        self.assertEqual(group, {
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": "rtk hook codex"}],
+        })
+        # Match Codex/Nix's normalized definition, not the input JSON bytes.
+        handler = group["hooks"][0]
+        normalized = {
+            "event_name": "pre_tool_use",
+            "matcher": group["matcher"],
+            "hooks": [{
+                "async": handler.get("async", False),
+                "command": handler["command"],
+                "timeout": handler.get("timeout", 600),
+                "type": handler["type"],
+            }],
+        }
+        digest = hashlib.sha256(json.dumps(
+            normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")).hexdigest()
+        hook_path = str(home / ".codex" / "hooks.json")
+        trust = settings["hooks"]["state"]
+        self.assertEqual(
+            trust[f"{hook_path}:pre_tool_use:0:0"]["trusted_hash"],
+            f"sha256:{digest}",
+        )
+        self.assertEqual(len(trust), 2)
+        self.assertEqual(
+            trust[f"{hook_path}:session_start:0:0"]["trusted_hash"],
+            "sha256:06548a65d143720b4561305061a21564fd877484854338649a2f447e27994852",
+        )
+        # The trust hash is tied to this reviewed definition, not merely
+        # the script filename. Changes require a new native hooks/list hash.
+        self.assertEqual(hooks["SessionStart"], [{
+            "hooks": [{
+                "type": "command",
+                "command": (
+                    "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+                    f'-File "{home.as_posix()}/.codex/herdr-agent-state.ps1" session'
+                ),
+                "timeout": 10,
+            }],
+        }])
+        self.assertTrue(settings["features"]["hooks"])
+        self.assertEqual(settings["model_provider"], "copilotd")
+        self.assertEqual(
+            settings["model_providers"]["copilotd"]["auth"]["args"][-1],
+            "copilotd",
+        )
 
 
 @unittest.skipUnless(POWERSHELL and RTK, "PowerShell 7 and RTK are required")

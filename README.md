@@ -38,6 +38,12 @@ PowerShell, terminal, editor, and coding-agent configuration to the Windows user
    repo's `secrets.yaml.age` to `~/.config/chezmoi/key.txt`. Shared skills require
    directory symlinks; enable Windows Developer Mode if your user can't create them.
 
+   To pair this PC with Moshi, add the token from the app’s **Settings → Hooks**
+   as the optional `moshi_pairing_token` string in `secrets.yaml.age`. From the
+   source directory, use `chezmoi edit-encrypted secrets.yaml.age`; commit only the
+   encrypted file. Without the field, apply skips pairing and retries on a later apply.
+   After pairing, Moshi keeps its own DPAPI-protected credentials on this PC.
+
    If you're switching from Scoop's HerdR desktop defaults, quit the app and copy
    any layouts or mods you want to keep from `~/scoop/persist/herdr-app/data/` to
    `~/.config/herdr-app/`. Skip `herdr-app.sock`; chezmoi doesn't move the old data.
@@ -66,5 +72,12 @@ use their own sign-ins. Supply any required OpenCode or MCP environment variable
 During `chezmoi apply`, the Codex and pi provider keys are decrypted and stored
 using Windows DPAPI for the current user. After verifying that Codex and pi can
 retrieve their keys, remove any obsolete credential exports; setup leaves them untouched.
+
+[Moshi for Windows](https://getmoshi.app/docs/install-moshi-hook) is an unsigned
+preview. DSC installs it and registers it at sign-in; Moshi updates itself.
+Chezmoi manages the entire [Moshi settings file](dot_config/moshi/config.toml)
+and preconfigures [integrations](.chezmoiscripts/run_onchange_before_moshi-integrations.ps1.tmpl)
+for Claude Code, Codex, GitHub Copilot CLI, OpenCode, and pi, including inline
+visuals for Claude Code and Codex.
 
 For source-editing rules, external pin updates, and tests, see [AGENTS.md](AGENTS.md).
