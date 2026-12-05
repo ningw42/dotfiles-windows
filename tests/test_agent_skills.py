@@ -633,7 +633,7 @@ class BinaryStdoutPublicationTests(PublisherCase):
         self.publish(catalog, runner=runner)
         self.assertEqual(runner.stdout_calls[1][1], ("docs", "--emit-skill"))
 
-        # Native mode rejects missing frontmatter, wrong name, malformed/null/unterminated/duplicate descriptions.
+        # Native mode rejects missing frontmatter, wrong name, malformed/null/unterminated/duplicate/bad-escape/unquoted-colon descriptions.
         for bad in (
             b"# plain markdown without frontmatter\n",
             skill_bytes("wrong-name", description="mismatch"),
@@ -641,13 +641,21 @@ class BinaryStdoutPublicationTests(PublisherCase):
             b'---\nname: tool\ndescription: ""\n---\nbody\n',
             b"---\nname: tool\ndescription: ''\n---\nbody\n",
             b'---\nname: tool\ndescription: "   "\n---\nbody\n',
+            b'---\nname: tool\ndescription: "\\t\\n"\n---\nbody\n',
+            b'---\nname: tool\ndescription: "bad\\q"\n---\nbody\n',
+            b'---\nname: tool\ndescription: "ok"#nospace\n---\nbody\n',
+            b"---\nname: tool\ndescription: 'ok' extra\n---\nbody\n",
+            b"---\nname: tool\ndescription: Render: a diagram\n---\nbody\n",
+            b"---\nname: tool\ndescription: trailing:\n---\nbody\n",
             b"---\nname: tool\ndescription: # comment only\n---\nbody\n",
             b"---\nname: tool\ndescription: |\n---\nbody\n",
             b"---\nname: tool\ndescription: null\n---\nbody\n",
             b"---\nname: tool\ndescription: ~\n---\nbody\n",
             b"---\nname: tool\ndescription: Null\n---\nbody\n",
             b"---\nname: tool\ndescription: true\n---\nbody\n",
+            b"---\nname: tool\ndescription: yes\n---\nbody\n",
             b"---\nname: tool\ndescription: 123\n---\nbody\n",
+            b"---\nname: tool\ndescription: 0x10\n---\nbody\n",
             b'---\nname: tool\ndescription: "unterminated\n---\nbody\n',
             b"---\nname: tool\ndescription: 'unterminated\n---\nbody\n",
             b"---\nname: tool\ndescription: [not, string]\n---\nbody\n",
@@ -658,14 +666,20 @@ class BinaryStdoutPublicationTests(PublisherCase):
             with self.subTest(bad=bad[:50]):
                 bad_runner = FakeRunner(stdout_map={"tool.exe": bad})
                 before = managed_snapshot(self.home)
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish(catalog, runner=bad_runner)
+                for dry_run in (True, False):
+                    with self.assertRaises(publisher.PublicationError):
+                        self.publish(catalog, dry_run=dry_run, runner=bad_runner)
                 self.assertEqual(managed_snapshot(self.home), before)
 
-        # Valid multiline YAML block scalar description is accepted.
-        block_desc = b"---\nname: tool\ndescription: >\n  Multiline description text.\n---\nbody\n"
-        self.publish(catalog, runner=FakeRunner(stdout_map={"tool.exe": block_desc}))
-        self.assertEqual((target / "SKILL.md").read_bytes(), block_desc)
+        # Valid quoted descriptions with colons and multiline YAML block scalars are accepted.
+        for valid_desc in (
+            b'---\nname: tool\ndescription: "Render: a diagram"\n---\nbody\n',
+            b"---\nname: tool\ndescription: 'Render: a diagram'\n---\nbody\n",
+            b"---\nname: tool\ndescription: >\n  Multiline description text.\n---\nbody\n",
+        ):
+            with self.subTest(valid=valid_desc[:50]):
+                self.publish(catalog, runner=FakeRunner(stdout_map={"tool.exe": valid_desc}))
+                self.assertEqual((target / "SKILL.md").read_bytes(), valid_desc)
 
     def test_manual_wrapper_stdout_binary_synthesizes_frontmatter_and_guards_drift(self):
         self.require_symlinks()
@@ -1278,17 +1292,20 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
         empty_dir.rmdir()
         write_bytes(root / "skills/one/SKILL.md", original)
 
-        # Foreign slot arriving mid-staging (caught by pre-mutation check) is also refused and preserved.
+        # Foreign slot arriving mid-transaction (introduced via the designated _create_directory_link
+        # probe before the second ownership check) is refused and preserved.
         write_skill(root, "skills/two", "two")
         arriving_slot = self.home / ".claude/skills/two"
-        original_write_tree = publisher._write_tree
+        original_create_link = publisher._create_directory_link
 
-        def inject_arriving_slot(path, files):
-            original_write_tree(path, files)
+        def inject_arriving_slot(link, target):
+            original_create_link(link, target)
             if not arriving_slot.exists():
                 write_bytes(arriving_slot / "user-arrived.txt", b"keep\n")
 
-        with mock.patch.object(publisher, "_write_tree", side_effect=inject_arriving_slot):
+        with mock.patch.object(
+            publisher, "_create_directory_link", side_effect=inject_arriving_slot
+        ):
             with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill.*appeared"):
                 self.publish(catalog)
         self.assertEqual((arriving_slot / "user-arrived.txt").read_bytes(), b"keep\n")
@@ -1576,8 +1593,8 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
                 self.publish({"archives": {}, "binaries": {}})
             self.assertEqual(managed_snapshot(self.home), before)
 
-        # 4. Missing symlink privilege during probe on a FRESH home restores the ENTIRE fresh home cleanly
-        # (including newly created lock and store parent directories).
+        # 4. Missing symlink privilege during probe AND fresh lock-marker fsync failure
+        # both restore the ENTIRE fresh home cleanly (including lock and store parent dirs).
         fresh_home = self.root / "fresh-no-symlink"
         fresh_home.mkdir()
         fresh_src = fresh_home / "inputs/ex"
@@ -1592,6 +1609,12 @@ class SafetyOwnershipAndRollbackTests(PublisherCase):
         self.assertFalse((fresh_home / ".local").exists())
         self.assertFalse((fresh_home / ".agents").exists())
         self.assertFalse((fresh_home / ".claude").exists())
+
+        with mock.patch.object(os, "fsync", side_effect=OSError("fixture disk error")):
+            with self.assertRaisesRegex(publisher.PublicationError, "fixture disk error"):
+                publisher.publish(fresh_home, {"archives": {"ex": {"directory": "inputs/ex"}}})
+        self.assertEqual(snapshot_entry(fresh_home), before_fresh)
+        self.assertFalse((fresh_home / ".local").exists())
 
     def test_post_commit_cleanup_failure_preserves_committed_state_and_reports_success(self):
         root, catalog = self.simple_archive("example", "one")

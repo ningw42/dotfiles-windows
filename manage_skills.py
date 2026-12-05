@@ -77,13 +77,23 @@ DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _HEADER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.S)
 _HEADER_NAMES_RE = re.compile(r"^name:[ \t]*(.*)$", re.M)
 _HEADER_NAME_VALUE_RE = re.compile(r"([\"']?)([a-z0-9-]+)\1[ \t]*(?:#.*)?\r?\Z")
-_BLOCK_SCALAR_RE = re.compile(r"\A[|>][+-]?[1-9]?[ \t]*(?:#.*)?\Z")
-_DOUBLE_QUOTED_RE = re.compile(r'\A"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?\Z')
-_SINGLE_QUOTED_RE = re.compile(r"\A'((?:[^']|'')*)'[ \t]*(?:#.*)?\Z")
-_YAML_NUMBER_RE = re.compile(r"\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
-_YAML_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+[ \t]*:")
-_YAML_NONSTRING_PLAIN = frozenset({"null", "~", "true", "false"})
-_YAML_UNSUPPORTED_LEAD = frozenset("[{!&*%@`|>?,-")
+_BLOCK_SCALAR_RE = re.compile(
+    r"\A[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*\Z"
+)
+_DOUBLE_QUOTED_RE = re.compile(
+    r'\A("(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?[ \t]*\Z'
+)
+_SINGLE_QUOTED_RE = re.compile(
+    r"\A'((?:[^']|'')*)'(?:[ \t]+#.*)?[ \t]*\Z"
+)
+_YAML_NUMBER_RE = re.compile(
+    r"\A[+-]?(?:0x[0-9a-fA-F]+|0o[0-7]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)\Z"
+)
+_YAML_PLAIN_COLON_RE = re.compile(r":(?:[ \t]|\Z)")
+_YAML_NONSTRING_PLAIN = frozenset(
+    {"null", "~", "true", "false", "yes", "no", "on", "off", ".nan", ".inf", "+.inf", "-.inf"}
+)
+_YAML_UNSUPPORTED_LEAD = frozenset("-?:,[]{}#&*!|>'\"%@`")
 
 _WINDOWS_INVALID = frozenset('<>:"\\|?*')
 _WINDOWS_DEVICES = frozenset(
@@ -670,6 +680,10 @@ def _is_plain_yaml_string(value: str) -> bool:
     unquoted = re.sub(r"[ \t]+#.*\Z", "", value).strip()
     if not unquoted:
         return False
+    if any(ord(ch) < 0x20 for ch in unquoted):
+        return False
+    if _YAML_PLAIN_COLON_RE.search(unquoted):
+        return False
     if unquoted.casefold() in _YAML_NONSTRING_PLAIN:
         return False
     if _YAML_NUMBER_RE.fullmatch(unquoted):
@@ -678,6 +692,14 @@ def _is_plain_yaml_string(value: str) -> bool:
 
 
 def _has_nonempty_description(header_text: str) -> bool:
+    """Validate a consciously supported subset of YAML string scalars for description.
+
+    Accepted forms (all others fail closed):
+    1. Single-line double-quoted JSON-compatible string (`"..."` [+ `# comment`]).
+    2. Single-line single-quoted YAML string (`'...'` [+ `# comment`]).
+    3. Space-indented block scalar (`|` / `>` with optional chomp/indent indicator).
+    4. Single-line plain unquoted string (no `: ` mapping colon, no YAML null/bool/num).
+    """
     lines = header_text.splitlines()
     matches = [index for index, line in enumerate(lines) if line.startswith("description:")]
     if len(matches) != 1:
@@ -696,43 +718,35 @@ def _has_nonempty_description(header_text: str) -> bool:
             cont_lines.append(next_line)
         else:
             break
-    nonblank_cont = [ln.strip() for ln in cont_lines if ln.strip()]
+    nonblank_cont = [ln for ln in cont_lines if ln.strip()]
+    has_noncomment_cont = any(not ln.lstrip().startswith("#") for ln in nonblank_cont)
 
-    if not value:
-        if not nonblank_cont:
-            return False
-        first = nonblank_cont[0]
-        if first.startswith("#") or first == "-" or first.startswith("- "):
-            return False
-        if _YAML_KEY_RE.match(first):
-            return False
-        if len(nonblank_cont) == 1:
-            return _is_plain_yaml_string(first)
-        return first[0] not in _YAML_UNSUPPORTED_LEAD
-
-    if value.startswith("#"):
+    if not value or value.startswith("#"):
         return False
 
     if _BLOCK_SCALAR_RE.fullmatch(value):
-        return bool(nonblank_cont)
+        return bool(nonblank_cont) and all(ln.startswith(" ") for ln in nonblank_cont)
 
     if value.startswith('"'):
         dq = _DOUBLE_QUOTED_RE.fullmatch(value)
-        if dq is None or any(not ln.startswith("#") for ln in nonblank_cont):
+        if dq is None or has_noncomment_cont:
             return False
-        return bool(dq.group(1).strip())
+        try:
+            decoded = json.loads(dq.group(1))
+        except ValueError:
+            return False
+        return isinstance(decoded, str) and bool(decoded.strip())
 
     if value.startswith("'"):
         sq = _SINGLE_QUOTED_RE.fullmatch(value)
-        if sq is None or any(not ln.startswith("#") for ln in nonblank_cont):
+        if sq is None or has_noncomment_cont:
             return False
-        return bool(sq.group(1).strip())
+        decoded = sq.group(1).replace("''", "'")
+        if any(ord(ch) < 0x20 and ch != "\t" for ch in decoded):
+            return False
+        return bool(decoded.strip())
 
-    if nonblank_cont and any(
-        ln == "-" or ln.startswith("- ") or _YAML_KEY_RE.match(ln)
-        for ln in nonblank_cont
-        if not ln.startswith("#")
-    ):
+    if has_noncomment_cont:
         return False
     return _is_plain_yaml_string(value)
 
@@ -2384,8 +2398,18 @@ def _open_lock_descriptor(path: Path, *, create: bool) -> int:
     return os.open(path, flags, 0o644)
 
 
-def _remove_created_lock_windows(path: Path, witness: os.stat_result) -> None:
-    """Delete a lock file we created only if no other handle holds it."""
+def _remove_created_lock_windows(
+    path: Path,
+    witness: os.stat_result,
+    *,
+    require_full_marker: bool,
+) -> str | None:
+    """Delete a lock file we created only if no other handle holds it.
+
+    Returns ``None`` when deletion is verified (or another live writer now holds
+    a handle to the lock), or a diagnostic string describing remaining evidence
+    when safe deletion could not be proven.
+    """
 
     import ctypes
     import msvcrt
@@ -2431,30 +2455,53 @@ def _remove_created_lock_windows(path: Path, witness: os.stat_result) -> None:
         None,
     )
     if handle == ctypes.c_void_p(-1).value:
-        return
+        err = ctypes.get_last_error()
+        if err in {2, 3, 32, 33}:
+            # Already absent or legitimately opened by another concurrent writer.
+            return None
+        return f"cannot exclusively reopen newly created lock {path}: {ctypes.WinError(err)}"
     try:
         descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    except BaseException:
+    except BaseException as exc:
         close_handle(handle)
-        return
+        return f"cannot wrap handle for newly created lock {path}: {exc}"
     try:
         st = os.fstat(descriptor)
         if not stat.S_ISREG(st.st_mode) or not os.path.samestat(st, witness):
-            return
+            return f"newly created lock {path} identity changed before cleanup; preserved"
         data = os.read(descriptor, len(LOCK_MARKER) + 1)
-        if data != LOCK_MARKER:
-            return
+        valid_owned = (
+            data == LOCK_MARKER if require_full_marker else LOCK_MARKER.startswith(data)
+        )
+        if not valid_owned:
+            return f"newly created lock {path} contents changed before cleanup; preserved"
         info = _FileDispositionInfo(1)
-        set_file_info(
+        ok = set_file_info(
             msvcrt.get_osfhandle(descriptor),
             4,  # FileDispositionInfo
             ctypes.byref(info),
             ctypes.sizeof(info),
         )
-    except OSError:
-        return
+        if not ok:
+            err = ctypes.get_last_error()
+            return (
+                f"SetFileInformationByHandle failed for newly created lock {path}: "
+                f"{ctypes.WinError(err)}"
+            )
+    except OSError as exc:
+        return f"error while deleting newly created lock {path}: {exc}"
     finally:
         os.close(descriptor)
+
+    try:
+        remaining = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot verify removal of newly created lock {path}: {exc}"
+    if os.path.samestat(remaining, witness):
+        return f"newly created lock {path} remained after deletion request; inspect manually"
+    return None
 
 
 class _WriterLock:
@@ -2465,6 +2512,7 @@ class _WriterLock:
         self._windows_locked = False
         self._posix_locked = False
         self._created = False
+        self._marker_written = False
         self._witness: os.stat_result | None = None
         self._created_dirs: list[_DirectoryAcquisition] = []
         self._committed = False
@@ -2472,16 +2520,91 @@ class _WriterLock:
     def mark_committed(self) -> None:
         self._committed = True
 
-    def _cleanup_created_dirs(self) -> None:
+    def _cleanup_created_dirs(self) -> list[str]:
+        issues: list[str] = []
         for acquisition in reversed(self._created_dirs):
             if not os.path.lexists(acquisition.path):
                 continue
             try:
-                if _owns_directory(acquisition):
-                    os.rmdir(acquisition.path)
-            except (OSError, PublicationError):
-                pass
+                if not _owns_directory(acquisition):
+                    issues.append(
+                        f"newly created directory {acquisition.path} identity changed; preserved"
+                    )
+                    continue
+                os.rmdir(acquisition.path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                # Non-empty directories (e.g. preserved recovery workspace or live writer)
+                # are intentionally left intact.
+                if exc.errno in {39, 17, 66} or getattr(exc, "winerror", None) == 145:
+                    continue
+                issues.append(f"could not remove newly created directory {acquisition.path}: {exc}")
+            except PublicationError as exc:
+                issues.append(str(exc))
         self._created_dirs.clear()
+        return issues
+
+    def _release_and_cleanup(self) -> str | None:
+        issues: list[str] = []
+        should_remove_lock = (
+            self._created and not self._committed and self._witness is not None
+        )
+        witness = self._witness
+        require_full_marker = self._marker_written
+
+        if self.file is not None:
+            descriptor = self.file.fileno()
+            try:
+                if should_remove_lock and os.name != "nt" and witness is not None:
+                    try:
+                        current_st = os.lstat(self.path)
+                        if stat.S_ISLNK(current_st.st_mode) or _is_reparse(current_st):
+                            issues.append(
+                                f"newly created lock {self.path} became a reparse point; preserved"
+                            )
+                        elif not os.path.samestat(current_st, witness):
+                            issues.append(
+                                f"newly created lock {self.path} identity changed; preserved"
+                            )
+                        else:
+                            os.unlink(self.path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        issues.append(
+                            f"could not unlink newly created lock {self.path}: {exc}"
+                        )
+                if self._windows_locked:
+                    import msvcrt
+
+                    self.file.seek(0)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                    self._windows_locked = False
+                elif self._posix_locked:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    self._posix_locked = False
+            finally:
+                self.file.close()
+                self.file = None
+
+        self._created = False
+        self._witness = None
+        self._marker_written = False
+
+        if should_remove_lock and os.name == "nt" and witness is not None:
+            win_issue = _remove_created_lock_windows(
+                self.path, witness, require_full_marker=require_full_marker
+            )
+            if win_issue is not None:
+                issues.append(win_issue)
+
+        if not self._committed and self._created_dirs:
+            issues.extend(self._cleanup_created_dirs())
+
+        return "; ".join(issues) if issues else None
 
     def __enter__(self) -> _WriterLock:
         store_root = self.path.parent
@@ -2507,6 +2630,11 @@ class _WriterLock:
             _reject_reparse(self.path, path_st, "publisher lock")
             if not os.path.samestat(st, path_st):
                 raise _error("publisher lock changed while being opened")
+            if created:
+                # Establish ownership immediately after exclusive creation so any
+                # locking/write/fsync failure cleans up this fresh lock safely.
+                self._created = True
+                self._witness = st
             try:
                 if os.name == "nt":
                     import msvcrt
@@ -2530,56 +2658,40 @@ class _WriterLock:
             marker = self.file.read()
             if created:
                 if marker:
+                    self._created = False
+                    self._witness = None
                     raise _error("new publisher lock unexpectedly contains data")
                 self.file.seek(0)
                 self.file.write(LOCK_MARKER)
                 self.file.truncate()
                 self.file.flush()
                 os.fsync(descriptor)
+                self._marker_written = True
             elif marker != LOCK_MARKER:
                 raise _error(
                     f"publisher lock has a foreign or incomplete marker: {self.path}"
                 )
-            self._created = created
-            self._witness = st
             return self
-        except BaseException:
-            self.__exit__(*sys.exc_info())
+        except BaseException as exc:
+            cleanup_issue = self._release_and_cleanup()
+            if cleanup_issue is not None:
+                raise PublicationError(
+                    f"{exc}; lock cleanup could not be verified, inspect remaining evidence: "
+                    f"{cleanup_issue}"
+                ) from exc
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        should_remove_lock = (
-            self._created and not self._committed and self._witness is not None
-        )
-        if self.file is not None:
-            descriptor = self.file.fileno()
-            try:
-                if should_remove_lock and self._posix_locked and self._witness is not None:
-                    try:
-                        current_st = os.lstat(self.path)
-                        if not (stat.S_ISLNK(current_st.st_mode) or _is_reparse(current_st)):
-                            if os.path.samestat(current_st, self._witness):
-                                os.unlink(self.path)
-                    except OSError:
-                        pass
-                if self._windows_locked:
-                    import msvcrt
-
-                    self.file.seek(0)
-                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-                    self._windows_locked = False
-                elif self._posix_locked:
-                    import fcntl
-
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
-                    self._posix_locked = False
-            finally:
-                self.file.close()
-                self.file = None
-        if should_remove_lock and os.name == "nt" and self._witness is not None:
-            _remove_created_lock_windows(self.path, self._witness)
-        if not self._committed and self._created_dirs:
-            self._cleanup_created_dirs()
+        cleanup_issue = self._release_and_cleanup()
+        if cleanup_issue is not None:
+            if exc is not None:
+                raise PublicationError(
+                    f"{exc}; lock cleanup could not be verified, inspect remaining evidence: "
+                    f"{cleanup_issue}"
+                ) from exc
+            raise PublicationError(
+                f"lock cleanup could not be verified, inspect remaining evidence: {cleanup_issue}"
+            )
 
 
 def _verify_pre_mutation(plan: _Plan) -> None:
