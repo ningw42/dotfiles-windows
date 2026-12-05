@@ -1,0 +1,32 @@
+# Declarative catalog for dynamically published agent skills.
+# External archive pins stay in .chezmoidata.toml so update_externals.py never
+# rewrites skill policy or strips comments here.
+#
+# Canonical target aliases:
+#   agents -> .agents/skills (Codex CLI, GitHub Copilot CLI, OpenCode, pi)
+#   claude -> .claude/skills (Claude Code)
+#   codex  -> .codex/skills  (Codex CLI only, for client-scoped skills)
+# Combining "agents" and "codex" on one source is rejected to avoid duplicate
+# skill discovery in Codex. Default targets are ["agents", "claude"].
+
+[agent_skills.archives.mattpocock-skills]
+directory = ".local/share/llm-agents/plugins/mattpocock-skills"
+
+[agent_skills.archives.humanlayer]
+directory = ".local/share/llm-agents/sources/humanlayer"
+include = ["plugins/show-me/skills/show-me"]
+exclude = ["plugins/show-me/skills/show-me/agents/openai.yaml"]
+
+[agent_skills.binaries.herdr-core]
+executable = "scoop/apps/herdr-core/current/herdr-core.exe"
+description = "Control HerdR Core with hc for persistent terminals, agent coordination, background commands, and remote machines."
+expect_prefix = "# hc manual (herdr-core)"
+preamble = """
+Use `hc`, not the legacy `herdr` command. If `HC_TERMINAL_ID` is absent,
+ask the user once this session before using HerdR Core for this work."""
+
+[agent_skills.binaries.moshi-visuals]
+executable = "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe"
+mode = "moshi-install"
+required = false
+targets = ["claude", "codex"]

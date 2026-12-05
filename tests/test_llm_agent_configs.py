@@ -88,9 +88,7 @@ class CodexProviderRoutingTests(unittest.TestCase):
 @unittest.skipUnless(CHEZMOI, "chezmoi is required for real template rendering")
 class ClaudeConfigTests(unittest.TestCase):
     def test_subscription_auth_and_model_effort(self):
-        settings = json.loads(render_template(
-            "dot_claude/settings.json.tmpl", extra_data={"agent_skills": {"sources": {}}},
-        ))
+        settings = json.loads(render_template("dot_claude/settings.json.tmpl"))
 
         self.assertNotIn("apiKeyHelper", settings)
         for key in (

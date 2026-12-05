@@ -1,0 +1,24 @@
+{{- if eq .chezmoi.os "windows" -}}
+# Run after every apply so archive skills, Scoop binaries, and optional binary
+# installs/uninstalls reconcile automatically without a source pin.
+# Encode paths as UTF-8 Base64 so spaces, apostrophes, smart quotes, and
+# non-ASCII characters never break PowerShell string parsing.
+param(
+    [string]$HomeRoot = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ .chezmoi.destDir | replace "\\" "/" | b64enc }}'))),
+    [string]$UserHome = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ .chezmoi.homeDir | replace "\\" "/" | b64enc }}'))),
+    [string]$PythonExecutable = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ printf "%s/scoop/apps/python/current/python.exe" (.chezmoi.homeDir | replace "\\" "/") | b64enc }}'))),
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+    throw "Managed Python is missing at '$PythonExecutable'; provision Python 3.11+ before publishing skills."
+}
+$publisher = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ joinPath .chezmoi.sourceDir "manage_skills.py" | replace "\\" "/" | b64enc }}'))
+$arguments = @('-I', '-B', '-X', 'utf8', $publisher, '--home', $HomeRoot, '--user-home', $UserHome)
+if ($DryRun) { $arguments += '--dry-run' }
+& $PythonExecutable @arguments
+if ($LASTEXITCODE -ne 0) {
+    throw "Agent skill publication failed (exit $LASTEXITCODE)."
+}
+{{ end -}}

@@ -1,7 +1,6 @@
 """Scratch-profile generation, contract validation and publication; no live agent installs."""
 
 import base64
-import hashlib
 import importlib.util
 import io
 import json
@@ -18,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('moshi_hooks', ROOT / '.chezmoitemplates/moshi/generate_hooks.py')
 hooks = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(hooks)
+sys.path.insert(0, str(ROOT))
+import manage_skills as skills_publisher  # noqa: E402
 
 
 def put(path, data):
@@ -32,7 +33,7 @@ CLAUDE_SKILL = '.claude/skills/moshi-visuals/SKILL.md'
 CODEX_SKILL = '.codex/skills/moshi-visuals/SKILL.md'
 # Stand-ins for a future release: new schemas, names and formatting are fine
 # for files hosted verbatim; new paths or changed mirrored declarations aren't.
-OUTPUTS = {
+HOOK_OUTPUTS = {
     PI: 'export default function activate() {} // 雪',
     '.config/opencode/plugins/moshi-hooks.ts': 'export default { setup() {} }',
     '.config/opencode/plugins/moshi-hooks-tui/tui.js': 'export default {}',
@@ -40,9 +41,12 @@ OUTPUTS = {
     '.claude/moshi-plugin/.claude-plugin/plugin.json': {'name': 'moshi-hook', 'future-key': True},
     '.claude/moshi-plugin/hooks/register.ts': 'export const install = () => {}',
     MODULES: {'modules': ['./register.ts'], 'upstream': True},
-    CLAUDE_SKILL: '# Claude release fixture\n雪\n',
-    CODEX_SKILL: '# Codex release fixture\n',
 }
+SKILL_OUTPUTS = {
+    CLAUDE_SKILL: '---\nname: moshi-visuals\ndescription: Claude release fixture\n---\n# Claude release fixture\n雪\n',
+    CODEX_SKILL: '---\nname: moshi-visuals\ndescription: Codex release fixture\n---\n# Codex release fixture\n',
+}
+OUTPUTS = {**HOOK_OUTPUTS, **SKILL_OUTPUTS}
 
 
 def stage_fixture(stage, declarations):
@@ -83,29 +87,41 @@ class MoshiHooksTests(unittest.TestCase):
         self.assertEqual((self.home / PI).read_bytes(), (self.stage / PI).read_bytes())
 
     def test_sandbox_does_not_inherit_agent_paths_or_credentials(self):
-        def inspect(args, *, cwd, env, stdin, **kw):
-            self.assertEqual(args, [self.exe, 'install', '--target', 'claude,codex,copilot,opencode,pi'])
-            self.assertEqual(stdin, subprocess.DEVNULL)
-            self.assertEqual(cwd, self.home)
-            self.assertTrue(env['MOSHI_SOCKET_PATH'].startswith(r'\\.\pipe\chezmoi-moshi-'))
-            for k in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'MOSHI_PAIRING_TOKEN', 'OPENCODE_CONFIG_DIR'):
-                self.assertNotIn(k, env)
-            self.assertIn('daemon_auto_start = false', (cwd / hooks.CODEX_CONFIG).read_text())
-            config = Path(env['MOSHI_HOOK_CONFIG_DIR']) / 'config.toml'
-            self.assertIs(tomllib.loads(config.read_text('utf-8'))['gateway']['inline_visuals'], True)
-        self.home.mkdir()
-        with patch.dict('os.environ', {'SystemRoot': str(self.root), 'CODEX_HOME': 'live', 'MOSHI_PAIRING_TOKEN': 'no'}), \
-             patch.object(hooks.subprocess, 'run', side_effect=inspect) as process:
-            hooks.generate(self.exe, self.home)
-            process.assert_called_once()
+        for case, kwargs, expected_targets in (
+            ('default-five', {}, 'claude,codex,copilot,opencode,pi'),
+            ('scoped-skills', {'targets': 'claude,codex'}, 'claude,codex'),
+        ):
+            with self.subTest(case=case):
+                stage = self.root / f'sandbox-{case}'
+                stage.mkdir()
 
-    def test_publishes_all_five_without_touching_shared_settings(self):
+                def inspect(args, *, cwd, env, stdin, **kw):
+                    self.assertEqual(args, [self.exe, 'install', '--target', expected_targets])
+                    self.assertEqual(stdin, subprocess.DEVNULL)
+                    self.assertEqual(cwd, stage)
+                    self.assertTrue(env['MOSHI_SOCKET_PATH'].startswith(r'\\.\pipe\chezmoi-moshi-'))
+                    for k in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'MOSHI_PAIRING_TOKEN', 'OPENCODE_CONFIG_DIR'):
+                        self.assertNotIn(k, env)
+                    self.assertIn('daemon_auto_start = false', (cwd / hooks.CODEX_CONFIG).read_text())
+                    config = Path(env['MOSHI_HOOK_CONFIG_DIR']) / 'config.toml'
+                    self.assertIs(tomllib.loads(config.read_text('utf-8'))['gateway']['inline_visuals'], True)
+
+                with patch.dict('os.environ', {'SystemRoot': str(self.root), 'CODEX_HOME': 'live', 'MOSHI_PAIRING_TOKEN': 'no'}), \
+                     patch.object(hooks.subprocess, 'run', side_effect=inspect) as process:
+                    hooks.generate(self.exe, stage, **kwargs)
+                    process.assert_called_once()
+
+    def test_publishes_only_seven_hooks_without_touching_shared_settings_or_skills(self):
         for key in (*hooks.SHARED, '.config/opencode/cli.json', '.copilot/hooks/herdr.json'):
             put(self.home / key, 'keep')
         self.publish()
-        for key in OUTPUTS:
+        for key in HOOK_OUTPUTS:
             self.assertEqual((self.home / key).read_bytes(), (self.stage / key).read_bytes())
-        paths = [self.home / key for key in (*OUTPUTS, hooks.RECEIPT)]
+        for key in SKILL_OUTPUTS:
+            self.assertFalse((self.home / key).exists())
+        receipt_data = json.loads((self.home / hooks.RECEIPT).read_bytes())
+        self.assertEqual(set(receipt_data['files']), set(HOOK_OUTPUTS))
+        paths = [self.home / key for key in (*HOOK_OUTPUTS, hooks.RECEIPT)]
         before = [p.stat().st_mtime_ns for p in paths]
         self.publish()
         self.assertEqual(before, [p.stat().st_mtime_ns for p in paths])
@@ -128,90 +144,105 @@ class MoshiHooksTests(unittest.TestCase):
             self.publish()
         self.assertEqual((self.home / MODULES).read_text(), 'local edit after first apply')
 
-    def test_skills_follow_the_hook_receipt_and_preserve_unowned_content(self):
-        # A foreign marker blocks even unrelated writes; a matching upstream
-        # install can be adopted without taking ownership of its sibling files.
-        marker = self.home / CODEX_SKILL
-        notes = marker.with_name('notes.md')
-        put(notes, 'private notes')
-        put(marker, 'private skill')
-        with self.assertRaisesRegex(ValueError, 'unowned'):
-            self.publish()
-        self.assertEqual(marker.read_text(), 'private skill')
-        self.assertFalse((self.home / CLAUDE_SKILL).exists())
-        self.assertFalse((self.home / hooks.RECEIPT).exists())
-        marker.write_bytes((self.stage / CODEX_SKILL).read_bytes())
-        self.publish()
+    def test_skill_paths_in_home_including_symlinks_are_untouched_by_hook_publisher(self):
+        # Skills are owned by the unified skill publisher (delivered as directory symlinks).
+        # The Moshi hook publisher must neither write nor reject skill paths in home.
+        skill_target = self.root / 'external-skill-store' / 'moshi-visuals'
+        put(skill_target / 'SKILL.md', 'owned by unified skill publisher\n')
         for key in (CLAUDE_SKILL, CODEX_SKILL):
-            put(self.stage / key, f'new release: {key}')
+            link = (self.home / key).parent
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(skill_target, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f'symlink not available: {error}')
         self.publish()
-        receipt = self.home / hooks.RECEIPT
-        previous = receipt.read_bytes()
+        for key in HOOK_OUTPUTS:
+            self.assertEqual((self.home / key).read_bytes(), (self.stage / key).read_bytes())
         for key in (CLAUDE_SKILL, CODEX_SKILL):
-            data = (self.stage / key).read_bytes()
-            self.assertEqual((self.home / key).read_bytes(), data)
-            self.assertEqual(json.loads(previous)['files'][key], hashlib.sha256(data).hexdigest())
-        put(self.home / CLAUDE_SKILL, 'local edit')
-        put(self.stage / CODEX_SKILL, 'next release')
-        with self.assertRaisesRegex(ValueError, 'modified'):
-            self.publish()
-        self.assertEqual((self.home / CLAUDE_SKILL).read_text(), 'local edit')
-        self.assertNotEqual(marker.read_bytes(), (self.stage / CODEX_SKILL).read_bytes())
-        self.assertEqual(receipt.read_bytes(), previous)
-        self.assertEqual(notes.read_text(), 'private notes')
+            link = (self.home / key).parent
+            self.assertTrue(link.is_symlink())
+            self.assertEqual((self.home / key).read_text('utf-8'), 'owned by unified skill publisher\n')
+        receipt_data = json.loads((self.home / hooks.RECEIPT).read_bytes())
+        self.assertEqual(set(receipt_data['files']), set(HOOK_OUTPUTS))
 
-    def test_redirected_skill_directory_or_marker_blocks_publication(self):
-        outside = self.root / 'outside'
-        put(outside / 'SKILL.md', 'foreign skill')
-        for key, directory in ((CLAUDE_SKILL, True), (CODEX_SKILL, False)):
-            with self.subTest(key=key):
-                marker = self.home / key
-                link = marker.parent if directory else marker
-                link.parent.mkdir(parents=True)
-                try:
-                    link.symlink_to(outside if directory else outside / 'SKILL.md', target_is_directory=directory)
-                except OSError as error:
-                    self.skipTest(f'symlink not available: {error}')
-                with self.assertRaisesRegex(ValueError, 'Unexpected file type'):
-                    self.publish()
-                self.assertTrue(link.is_symlink())
-                self.assertEqual((outside / 'SKILL.md').read_text(), 'foreign skill')
-                self.assertFalse((self.home / PI).exists())
-                link.unlink()
-
-    def test_shared_publisher_and_moshi_keep_separate_skill_outputs(self):
-        # Exercise the actual shared publisher against the repository's source
-        # declarations. Only its external source contents are test fixtures.
-        sources = tomllib.loads((ROOT / '.chezmoidata.toml').read_text('utf-8'))['agent_skills']['sources']
-        for source, skill, relative in (
-            ('humanlayer', 'show-me', 'plugins/show-me/skills/show-me'),
-            ('mattpocock-skills', 'grilling', 'skills/grilling'),
-        ):
-            root = self.home / sources[source]['directory']
-            put(root / 'LICENSE', 'fixture license')
-            put(root / relative / 'SKILL.md', f'---\nname: {skill}\ndescription: fixture\n---\n')
-        shared = self.home / '.agents/skills'
-        # Native shared publication requires directory symlink support.
+    def test_moshi_hook_generator_and_unified_skill_publisher_coexist_without_collision(self):
+        # Exercise both the Moshi hook generator (7 hook files) and the unified
+        # skill publisher (archives + herdr-core + moshi-visuals) in one home.
         try:
-            (self.root / 'probe').symlink_to(self.home, target_is_directory=True)
+            (self.root / 'probe').symlink_to(self.stage, target_is_directory=True)
         except OSError as error:
             self.skipTest(f'directory symlink not available: {error}')
-        def publish_shared():
-            command = [sys.executable, '-I', '-B', ROOT / 'manage_skills.py', '--home', self.home]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        self.home.mkdir(exist_ok=True)
+        local_app = self.root / 'localappdata'
+        moshi_exe = local_app / 'Programs/Moshi Hook/bin/moshi-hook.exe'
+        put(moshi_exe, 'moshi')
+        hc_exe = self.home / 'scoop/apps/herdr-core/current/herdr-core.exe'
+        put(hc_exe, 'herdr-core')
 
-        publish_shared()
+        catalog = tomllib.loads((ROOT / '.chezmoidata/agent-skills.toml').read_text('utf-8'))
+        archives = catalog['agent_skills']['archives']
+        put(self.home / archives['humanlayer']['directory'] / 'LICENSE', 'HL license\n')
+        put(self.home / archives['humanlayer']['directory'] / 'plugins/show-me/skills/show-me/SKILL.md',
+            '---\nname: show-me\ndescription: show me\n---\n')
+        put(self.home / archives['mattpocock-skills']['directory'] / 'LICENSE', 'Matt license\n')
+        put(self.home / archives['mattpocock-skills']['directory'] / 'skills/grilling/SKILL.md',
+            '---\nname: grilling\ndescription: grilling v1\n---\n')
+
+        moshi_skills = {
+            CLAUDE_SKILL: SKILL_OUTPUTS[CLAUDE_SKILL],
+            CODEX_SKILL: SKILL_OUTPUTS[CODEX_SKILL],
+        }
+
+        class CoexistenceRunner:
+            def run_stdout(self, executable, args):
+                return b'# hc manual (herdr-core)\n\nCoexistence manual.\n'
+
+            def run_moshi_install(self, executable, stage, targets):
+                for key, content in moshi_skills.items():
+                    put(stage / key, content)
+
+        def publish_skills():
+            return skills_publisher.publish(
+                self.home,
+                ROOT / '.chezmoidata/agent-skills.toml',
+                env={'LOCALAPPDATA': str(local_app)},
+                runner=CoexistenceRunner(),
+            )
+
+        # Phase 1 (run_onchange_before): Moshi hooks publish 7 hook files.
         self.publish()
-        changed = '---\nname: grilling\ndescription: updated fixture\n---\n'
-        put(self.home / sources['mattpocock-skills']['directory'] / 'skills/grilling/SKILL.md', changed)
-        publish_shared()
-        self.assertEqual({p.name for p in shared.iterdir()}, {'show-me', 'grilling'})
-        self.assertEqual((shared / 'grilling/SKILL.md').read_text('utf-8'), changed)
-        for key in (CLAUDE_SKILL, CODEX_SKILL):
-            marker = self.home / key
-            self.assertFalse(marker.parent.is_symlink())
-            self.assertEqual(marker.read_bytes(), (self.stage / key).read_bytes())
+        # Phase 2 (run_after): Unified skill publisher publishes archives + binaries + moshi-visuals.
+        first_skills = publish_skills()
+        self.assertEqual(set(first_skills.targets['agents']), {'grilling', 'herdr-core', 'show-me'})
+        self.assertEqual(set(first_skills.targets['claude']), {'grilling', 'herdr-core', 'moshi-visuals', 'show-me'})
+        self.assertEqual(first_skills.targets['codex'], ('moshi-visuals',))
+
+        # Update both a Moshi hook and archive + Moshi skills cleanly without colliding.
+        with (self.stage / PI).open('a', encoding='utf-8') as f:
+            f.write('// updated hook\n')
+        put(self.home / archives['mattpocock-skills']['directory'] / 'skills/grilling/SKILL.md',
+            '---\nname: grilling\ndescription: grilling v2\n---\n')
+        moshi_skills[CODEX_SKILL] = '---\nname: moshi-visuals\ndescription: Codex v2\n---\n# Codex v2\n'
+
+        self.publish()
+        publish_skills()
+
+        self.assertTrue((self.home / PI).read_text('utf-8').endswith('// updated hook\n'))
+        self.assertIn('grilling v2', (self.home / '.claude/skills/grilling/SKILL.md').read_text('utf-8'))
+        self.assertIn('Codex v2', (self.home / CODEX_SKILL).read_text('utf-8'))
+        self.assertTrue((self.home / CLAUDE_SKILL).parent.is_symlink())
+        self.assertTrue((self.home / CODEX_SKILL).parent.is_symlink())
+        hook_receipt = json.loads((self.home / hooks.RECEIPT).read_bytes())
+        self.assertEqual(set(hook_receipt['files']), set(HOOK_OUTPUTS))
+
+        # Uninstalling Moshi retires its skill symlinks while leaving hooks intact.
+        moshi_exe.unlink()
+        retired = publish_skills()
+        self.assertEqual(retired.removed, ('moshi-visuals',))
+        self.assertFalse((self.home / CLAUDE_SKILL).parent.exists())
+        self.assertFalse((self.home / CODEX_SKILL).parent.exists())
+        self.assertTrue((self.home / PI).is_file())
 
     def test_detects_new_or_changed_contract_before_publishing(self):
         extra = self.stage / '.pi/new-sidecar.json'
@@ -219,11 +250,13 @@ class MoshiHooksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'new-sidecar'):
             self.publish()
         extra.unlink()
-        missing = self.stage / COPILOT
-        missing.unlink()
-        with self.assertRaisesRegex(ValueError, 'generated files'):
-            self.publish()
-        put(missing, OUTPUTS[COPILOT])
+        for removed in (COPILOT, CLAUDE_SKILL, CODEX_SKILL):
+            with self.subTest(removed=removed):
+                missing = self.stage / removed
+                missing.unlink()
+                with self.assertRaisesRegex(ValueError, 'generated files'):
+                    self.publish()
+                put(missing, OUTPUTS[removed])
         for path, drift in (
             (hooks.CODEX_HOOKS, {'hooks': {}}),
             (hooks.CODEX_HOOKS, '{"hooks": {}, "hooks": ' + json.dumps(self.declarations['codex']) + '}'),
@@ -240,8 +273,8 @@ class MoshiHooksTests(unittest.TestCase):
         self.assertFalse(self.home.exists())
 
     def test_invalid_verbatim_outputs_block_publication(self):
-        for key, corrupt in ((PI, b'\xff'), (COPILOT, b'{} garbage'), (MODULES, b'[NaN]'),
-                             (COPILOT, '{}'.encode('utf-16'))):
+        for key, corrupt in ((PI, b'\xff'), (CLAUDE_SKILL, b'\xff'), (COPILOT, b'{} garbage'),
+                             (MODULES, b'[NaN]'), (COPILOT, '{}'.encode('utf-16'))):
             with self.subTest(key=key, data=corrupt):
                 path = self.stage / key
                 before = path.read_bytes()
@@ -253,12 +286,14 @@ class MoshiHooksTests(unittest.TestCase):
 
     def test_out_of_inventory_receipt_cannot_authorize_publication(self):
         receipt = self.home / hooks.RECEIPT
-        put(receipt, {'schema': 1, 'files': {hooks.CODEX_CONFIG: 'a' * 64}})
-        before = receipt.read_bytes()
-        with self.assertRaisesRegex(ValueError, 'Unrecognized Moshi receipt'):
-            self.publish()
-        self.assertEqual(receipt.read_bytes(), before)
-        self.assertFalse((self.home / PI).exists())
+        for rogue in (hooks.CODEX_CONFIG, CLAUDE_SKILL, CODEX_SKILL):
+            with self.subTest(rogue=rogue):
+                put(receipt, {'schema': 1, 'files': {rogue: 'a' * 64}})
+                before = receipt.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'Unrecognized Moshi receipt'):
+                    self.publish()
+                self.assertEqual(receipt.read_bytes(), before)
+                self.assertFalse((self.home / PI).exists())
 
     def test_redirected_parent_cannot_escape_destination(self):
         self.home.mkdir()

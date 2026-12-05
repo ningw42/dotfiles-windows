@@ -470,34 +470,33 @@ extra = { "odd.key" = ["text", true, 2, 3.5], day = 2026-01-02, clock = 03:04:05
         self.assertEqual(result["title"], original["title"])
         self.assertEqual(result["external_resources"]["pins"]["theme"]["sha256"], HASH_ABC)
 
-    def test_pin_refresh_preserves_agent_skill_sources_and_include_order(self):
-        source = {
-            "directory": ".local/share/llm-agents/sources/[literal]",
-            "include": [
-                "plugins/show-me/skills/show-me",
-                "LICENSE",
-                "support/[draft].md",
-            ],
-            "exclude": ["support/private"],
-        }
-        content = FIXED_DATA + '''
-[agent_skills.sources.humanlayer]
-directory = ".local/share/llm-agents/sources/[literal]"
-include = [
-  "plugins/show-me/skills/show-me",
-  "LICENSE",
-  "support/[draft].md",
-]
-exclude = ["support/private"]
-'''
-        self.path.write_text(content, encoding="utf-8")
+    def test_pin_refresh_leaves_separate_agent_skills_catalog_untouched(self):
+        catalog_path = self.root / ".chezmoidata" / "agent-skills.toml"
+        catalog_path.parent.mkdir(parents=True, exist_ok=True)
+        catalog_bytes = (
+            "# Hand-maintained skill policy comment.\n"
+            "[agent_skills.archives.humanlayer]\n"
+            'directory = ".local/share/llm-agents/sources/[literal]"\n'
+            'include = ["plugins/show-me/skills/show-me"]\n'
+            'exclude = ["plugins/show-me/skills/show-me/agents/openai.yaml"]\n'
+        ).encode("utf-8")
+        catalog_path.write_bytes(catalog_bytes)
 
         status, stdout, stderr = self.run_update({"https://example.test/theme": b"abc"})
 
         self.assertEqual(status, 1, stderr)
-        rendered = self.path.read_text(encoding="utf-8")
-        parsed = tomllib.loads(rendered)
-        self.assertEqual(parsed["agent_skills"]["sources"]["humanlayer"], source)
+        self.assertEqual(catalog_path.read_bytes(), catalog_bytes)
+        self.assertNotIn("agent_skills", tomllib.loads(self.path.read_text(encoding="utf-8")))
+
+    def test_repository_pin_file_is_decoupled_from_skill_catalog(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        pin_data = tomllib.loads((repo_root / ".chezmoidata.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("agent_skills", pin_data)
+        catalog = tomllib.loads(
+            (repo_root / ".chezmoidata" / "agent-skills.toml").read_text(encoding="utf-8")
+        )
+        self.assertIn("agent_skills", catalog)
+        self.assertEqual(set(catalog["agent_skills"]), {"archives", "binaries"})
 
     def test_canonical_write_round_trips_unicode_and_escaped_control_characters(self):
         content = '"标签😀" = "文字😀\\u007f"\n' + FIXED_DATA

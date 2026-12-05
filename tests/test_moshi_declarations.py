@@ -70,8 +70,7 @@ class MoshiDeclarationTests(unittest.TestCase):
         self.exe.parent.mkdir(parents=True)
 
     def render(self, path, **kwargs):
-        return render_template(path, home=str(self.home), local_app_data=self.local,
-                               extra_data={"agent_skills": {"sources": {}}}, **kwargs)
+        return render_template(path, home=str(self.home), local_app_data=self.local, **kwargs)
 
     def configs(self):
         return (

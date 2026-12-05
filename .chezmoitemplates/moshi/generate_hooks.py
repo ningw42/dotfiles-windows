@@ -20,6 +20,10 @@ CODEX_HOOKS = '.codex/hooks.json'
 CODEX_CONFIG = '.codex/config.toml'
 SHARED = (CLAUDE_SETTINGS, CODEX_HOOKS, CODEX_CONFIG)
 RECEIPT = '.local/share/chezmoi-moshi/hook-receipt.json'
+SKILLS = (
+    '.claude/skills/moshi-visuals/SKILL.md',
+    '.codex/skills/moshi-visuals/SKILL.md',
+)
 OUTPUTS = (
     '.pi/agent/extensions/moshi-hooks.ts',
     '.config/opencode/plugins/moshi-hooks.ts',
@@ -28,8 +32,6 @@ OUTPUTS = (
     f'{CLAUDE_PLUGIN}/.claude-plugin/plugin.json',
     f'{CLAUDE_PLUGIN}/hooks/register.ts',
     f'{CLAUDE_PLUGIN}/hooks/hooks.json',
-    '.claude/skills/moshi-visuals/SKILL.md',
-    '.codex/skills/moshi-visuals/SKILL.md',
 )
 
 
@@ -53,7 +55,8 @@ def check_path(root, relative):
     return path
 
 
-def generate(exe, stage):
+def generate(exe, stage, targets=TARGETS):
+    require(isinstance(targets, str) and bool(targets.strip()), 'Moshi install targets must be a nonblank string')
     # Never inherit agent overrides, tokens, the real named pipe, or a PATH from
     # which the installer might discover and act on an already-running Codex.
     env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT') if k in os.environ}
@@ -70,10 +73,10 @@ def generate(exe, stage):
     env.update(PATH=str(Path(env['SystemRoot']) / 'System32'), MOSHI_HOOK_SKIP_FIRST_RUN='1',
                MOSHI_SOCKET_PATH=rf'\\.\pipe\chezmoi-moshi-{uuid.uuid4().hex}')
     # Include the inline-visual skills, but don't migrate or start a Codex daemon.
-    (stage / CODEX_CONFIG).parent.mkdir()
+    (stage / CODEX_CONFIG).parent.mkdir(exist_ok=True)
     (stage / CODEX_CONFIG).write_text('[features]\ndaemon_auto_start = false\n', encoding='utf-8')
     (stage / 'moshi-config/config.toml').write_text('[gateway]\ninline_visuals = true\n', encoding='utf-8')
-    subprocess.run([exe, 'install', '--target', TARGETS], cwd=stage, env=env,
+    subprocess.run([exe, 'install', '--target', targets], cwd=stage, env=env,
                    stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=60)
 
 
@@ -92,7 +95,8 @@ def validate(stage, hooks):
     # install an upgrade or silently drop a new component of its integration.
     files = {path.relative_to(stage).as_posix() for agent in ('.pi', '.claude', '.codex', '.copilot', '.config/opencode')
              for path in (stage / agent).rglob('*') if not path.is_dir()}
-    require(files == {*SHARED, *OUTPUTS}, f'Moshi changed generated files: {sorted(files ^ {*SHARED, *OUTPUTS})}')
+    expected_files = {*SHARED, *OUTPUTS, *SKILLS}
+    require(files == expected_files, f'Moshi changed generated files: {sorted(files ^ expected_files)}')
     contents = {key: check_path(stage, key).read_bytes() for key in files}
     expected = {
         CLAUDE_SETTINGS: {'env': {'CLAUDE_CODE_PLUGIN_DIRS': str(stage / CLAUDE_PLUGIN)}, 'hooks': hooks['claude']},

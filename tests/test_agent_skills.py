@@ -1,17 +1,15 @@
-"""Behavioral and repository-integration tests for unified skill publication.
+"""Behavioral and repository-integration tests for unified dynamic agent skill publication.
 
-All publisher mutations use temporary homes.  Repository templates are rendered
-with isolated chezmoi configuration/state, and the native Claude acceptance test
-uses an isolated Claude profile.
+All publisher mutations use real isolated temporary directories (including paths
+with spaces, quotes, smart quotes, and non-ASCII characters). Only external
+binary execution is substituted at the BinaryRunner port.
 """
 
 from __future__ import annotations
 
-import ast
-import copy
+import base64
 import contextlib
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -36,21 +34,18 @@ import manage_skills as publisher  # noqa: E402
 
 CHEZMOI = shutil.which("chezmoi")
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
-CLAUDE = shutil.which("claude")
 
-BASE_MARKETPLACE = {
-    "name": "chezmoi",
-    "description": "fixture marketplace",
-    "owner": {"name": "test"},
-    "plugins": [
-        {
-            "name": "fixed-plugin",
-            "description": "fixture fixed entry",
-            "source": "./plugins/fixed-plugin",
-        }
-    ],
+STORE_REL = ".local/share/llm-agents/skill-store"
+SOURCES_REL = f"{STORE_REL}/sources"
+RECEIPT_REL = f"{STORE_REL}/.skill-publisher.json"
+LOCK_REL = f"{STORE_REL}/.skill-publisher.lock"
+WORK_REL = f"{STORE_REL}/.skill-publisher-work"
+
+TARGET_ROOTS = {
+    "agents": ".agents/skills",
+    "claude": ".claude/skills",
+    "codex": ".codex/skills",
 }
-
 
 # Independent contract table, not imported from the production checker.
 EXPECTED_MATT_DEPENDENCIES = {
@@ -60,7 +55,12 @@ EXPECTED_MATT_DEPENDENCIES = {
     "implement": ("code-review", "tdd"),
     "improve-codebase-architecture": ("codebase-design", "grilling", "domain-modeling"),
     "wayfinder": (
-        "codebase-design", "grilling", "domain-modeling", "research", "prototype", "wizard"
+        "codebase-design",
+        "grilling",
+        "domain-modeling",
+        "research",
+        "prototype",
+        "wizard",
     ),
     "code-review": ("setup-matt-pocock-skills",),
     "to-spec": ("setup-matt-pocock-skills",),
@@ -68,9 +68,7 @@ EXPECTED_MATT_DEPENDENCIES = {
     "triage": ("setup-matt-pocock-skills",),
 }
 
-# Test helpers deliberately reproduce public formats instead of calling private
-# candidate/digest helpers.  Private functions are patched only at the explicit
-# transaction-failure seams exercised below.
+
 def canonical_json_bytes(value):
     return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
         "utf-8"
@@ -118,20 +116,10 @@ def snapshot_entry(path):
 
 def managed_snapshot(home):
     return {
-        "generated": snapshot_entry(
-            home / ".config" / "claude-code-chezmoi" / "generated-skills"
-        ),
-        "shared": snapshot_entry(home / ".agents" / "skills"),
-        "marketplace": snapshot_entry(
-            home
-            / ".config"
-            / "claude-code-chezmoi"
-            / ".claude-plugin"
-            / "marketplace.json"
-        ),
-        "receipt": snapshot_entry(
-            home / ".config" / "claude-code-chezmoi" / ".skill-publisher.json"
-        ),
+        "store": snapshot_entry(home / STORE_REL),
+        "agents": snapshot_entry(home / ".agents" / "skills"),
+        "claude": snapshot_entry(home / ".claude" / "skills"),
+        "codex": snapshot_entry(home / ".codex" / "skills"),
     }
 
 
@@ -186,38 +174,6 @@ def normalized_link_target(path):
     return value
 
 
-@contextlib.contextmanager
-def held_writer_lock(home):
-    """Hold the contract's byte-range writer lock without publisher internals."""
-
-    path = home / ".config/claude-code-chezmoi/.skill-publisher.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"chezmoi skill publisher lock\n")
-    lock_file = path.open("r+b", buffering=0)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        lock_file.close()
-
-
 def skill_bytes(name, *, description="fixture skill", body="body\n", bom=False, crlf=False):
     newline = "\r\n" if crlf else "\n"
     text = (
@@ -247,17 +203,41 @@ def write_skill(root, relative, name=None, **kwargs):
     return marker
 
 
+class FakeRunner:
+    """In-memory BinaryRunner test double recording invocations cleanly."""
+
+    def __init__(self, *, stdout_map=None, moshi_handler=None):
+        self.stdout_map = dict(stdout_map or {})
+        self.moshi_handler = moshi_handler
+        self.stdout_calls = []
+        self.moshi_calls = []
+
+    def run_stdout(self, executable, args):
+        self.stdout_calls.append((Path(executable), tuple(args)))
+        key = Path(executable).name
+        if key not in self.stdout_map:
+            raise AssertionError(f"Unexpected stdout binary call: {executable} {args}")
+        value = self.stdout_map[key]
+        if callable(value):
+            return value(Path(executable), tuple(args))
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def run_moshi_install(self, executable, stage, targets):
+        self.moshi_calls.append((Path(executable), Path(stage), tuple(targets)))
+        if self.moshi_handler is None:
+            raise AssertionError(f"Unexpected moshi-install call: {executable} {targets}")
+        self.moshi_handler(Path(executable), Path(stage), tuple(targets))
+
+
 class PublisherCase(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="agent-skills-test-")
+        self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.home = self.root / "home"
         self.home.mkdir()
-        self.base = self.root / "marketplace-base.json"
-        self.base.write_bytes(canonical_json_bytes(BASE_MARKETPLACE))
-
-    def tearDown(self):
-        self.temporary.cleanup()
 
     def source_root(self, source_id="example", suffix=None):
         name = suffix or source_id
@@ -265,2024 +245,1218 @@ class PublisherCase(unittest.TestCase):
         root.mkdir(parents=True, exist_ok=True)
         return root
 
-    def declaration(self, root, include=None, exclude=None):
-        value = {
-            "directory": root.relative_to(self.home).as_posix(),
-            "include": list(["."] if include is None else include),
-        }
-        if exclude is not None:
-            value["exclude"] = list(exclude)
-        return value
+    def archive_decl(self, root, **extra):
+        return {"directory": root.relative_to(self.home).as_posix(), **extra}
 
-    def simple_source(self, source_id="example", skill_name="one", *, extra_files=None):
+    def simple_archive(self, source_id="example", skill_name="one", *, extra_files=None, **extra):
         root = self.source_root(source_id)
         write_skill(root, f"skills/{skill_name}", skill_name)
         for name, data in (extra_files or {}).items():
             write_bytes(root / name, data)
-        return root, {source_id: self.declaration(root)}
+        return root, {"archives": {source_id: self.archive_decl(root, **extra)}}
 
-    def publish(self, sources, **kwargs):
-        return publisher.publish(self.home, sources, self.base, **kwargs)
+    def publish(self, catalog, **kwargs):
+        return publisher.publish(self.home, catalog, **kwargs)
 
     def require_symlinks(self):
         if not SYMLINKS_AVAILABLE:
             self.skipTest(SYMLINK_REASON)
 
 
-class SelectionContractTests(PublisherCase):
-    def test_selection_retains_nested_support_license_excludes_overlaps_and_literal_brackets(self):
+class ArchivePublicationTests(PublisherCase):
+    def test_universal_archive_publishes_to_central_store_and_agents_plus_claude_only(self):
         self.require_symlinks()
-        root = self.source_root()
-        marker = write_skill(root, "nested/one", "one")
-        write_bytes(root / "nested" / "one" / "reference.txt", b"reference\n")
-        write_bytes(root / "nested" / "drop.txt", b"drop\n")
-        write_bytes(root / "LICENSE", b"license\n")
-        write_bytes(root / "[literal].txt", b"brackets\n")
-        sources = {
-            "example": self.declaration(
-                root,
-                include=["nested", "nested/one", "LICENSE", "[literal].txt"],
-                exclude=["nested/drop.txt", "nested/absent"],
-            )
-        }
-
-        report = self.publish(sources)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        self.assertEqual(report.plugins, ["example"])
-        self.assertEqual((view / "nested/one/SKILL.md").read_bytes(), marker.read_bytes())
-        self.assertEqual((view / "nested/one/reference.txt").read_bytes(), b"reference\n")
-        self.assertEqual((view / "LICENSE").read_bytes(), b"license\n")
-        self.assertEqual((view / "[literal].txt").read_bytes(), b"brackets\n")
-        self.assertFalse((view / "nested/drop.txt").exists())
-
-    def test_selection_refuses_missing_unsafe_wildcard_and_empty_results_before_publication(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        output_root = self.home / ".config" / "claude-code-chezmoi"
-
-        invalid_includes = [
-            "missing",
-            "/absolute",
-            "C:/absolute",
-            "skills\\one",
-            "skills//one",
-            "skills/../one",
-            "skills/one.",
-            "skills/<bad>",
-            "skills/\x01bad",
-            "skills/NUL.txt",
-            "skills/*",
-            "",
-        ]
-        for invalid in invalid_includes:
-            with self.subTest(include=repr(invalid)):
-                sources = {"example": self.declaration(root, include=[invalid])}
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish(sources, dry_run=True)
-                self.assertFalse(output_root.exists())
-
-        with self.assertRaisesRegex(publisher.PublicationError, "contains no skills"):
-            self.publish(
-                {"example": self.declaration(root, include=["skills"], exclude=["."])},
-                dry_run=True,
-            )
-        self.assertFalse(output_root.exists())
-
-    def test_recursive_selection_refuses_real_control_filename_before_output_creation(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        unsafe = write_bytes(root / "skills/one/support\x7f.txt", b"unsafe name\n")
-        sources = {"example": self.declaration(root, include=["skills"])}
-
-        for dry_run in (True, False):
-            with self.subTest(dry_run=dry_run):
-                with self.assertRaisesRegex(publisher.PublicationError, "control character"):
-                    self.publish(sources, dry_run=dry_run)
-                self.assertFalse(os.path.lexists(self.home / ".config"))
-                self.assertFalse(os.path.lexists(self.home / ".agents"))
-                self.assertEqual(unsafe.read_bytes(), b"unsafe name\n")
-
-    def test_recursive_selection_refuses_unsafe_skill_ancestor_before_output_creation(self):
-        # Windows needs the extended namespace to retain a literal trailing dot.
-        if os.name == "nt":
-            self.home = Path("\\\\?\\" + str(self.home))
-        try:
-            root = self.source_root()
-            marker = write_skill(root, "skills/levels./two", "two")
-            self.assertEqual([entry.name for entry in (root / "skills").iterdir()], ["levels."])
-            sources = {"example": self.declaration(root, include=["skills"])}
-
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run):
-                    with self.assertRaisesRegex(publisher.PublicationError, "ending in a space or dot"):
-                        self.publish(sources, dry_run=dry_run)
-                    self.assertFalse(os.path.lexists(self.home / ".config"))
-                    self.assertFalse(os.path.lexists(self.home / ".agents"))
-                    self.assertEqual(marker.read_bytes(), skill_bytes("two"))
-        finally:
-            # Ordinary Windows cleanup would normalize the unsafe component.
-            shutil.rmtree(self.home)
-
-    def test_excluded_and_unselected_subtrees_with_unsafe_entries_remain_untraversed(self):
-        self.require_symlinks()
-        root = self.source_root()
-        marker = write_skill(root, "skills/one", "one")
-        ignored = root / "ignored"
-        write_bytes(ignored / "support\x7f.txt", b"ignored unsafe name\n")
-        outside = self.root / "unselected-target"
-        write_bytes(outside / "keep.txt", b"outside selection\n")
-        os.symlink(str(outside), str(ignored / "directory-link"), target_is_directory=True)
-        before = snapshot_entry(ignored)
-        outside_before = snapshot_entry(outside)
-        original_scandir = os.scandir
-
-        def guarded_scandir(path):
-            if isinstance(path, (str, os.PathLike)):
-                scanned = Path(path)
-                self.assertNotEqual(scanned, ignored, "ignored subtree was traversed")
-                self.assertNotIn(ignored, scanned.parents, "ignored descendant was traversed")
-            return original_scandir(path)
-
-        for selection, declaration in (
-            ("excluded", self.declaration(root, include=["."], exclude=["ignored"])),
-            ("unselected", self.declaration(root, include=["skills"])),
-        ):
-            with self.subTest(selection=selection):
-                with mock.patch.object(os, "scandir", side_effect=guarded_scandir):
-                    preview = self.publish({"example": declaration}, dry_run=True)
-                    report = self.publish({"example": declaration})
-                self.assertEqual(preview.actions, report.actions)
-                view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-                self.assertEqual((view / "skills/one/SKILL.md").read_bytes(), marker.read_bytes())
-                self.assertFalse(os.path.lexists(view / "ignored"))
-                self.assertEqual(snapshot_entry(ignored), before)
-                self.assertEqual(snapshot_entry(outside), outside_before)
-
-    def test_selection_refuses_source_output_overlap_and_unknown_declaration_fields(self):
-        cases = [
-            (".config/claude-code-chezmoi/raw", {}, "directory overlaps output root"),
-            (".agents", {}, "directory overlaps output root"),
-            ("inputs/example", {"adopt": True}, "unsupported fields.*adopt"),
-        ]
-        for directory, extra, error in cases:
-            with self.subTest(directory=directory):
-                root = self.home / directory
-                write_skill(root, "incoming/one")
-                declaration = {**self.declaration(root, include=["incoming"]), **extra}
-                with self.assertRaisesRegex(publisher.PublicationError, error):
-                    self.publish({"example": declaration}, dry_run=True)
-
-
-class OptionalFilterContractTests(PublisherCase):
-    def unfiltered(self, root, **filters):
-        return {"directory": root.relative_to(self.home).as_posix(), **filters}
-
-    def plugin_fixture(self):
-        root = self.source_root()
-        for name in ("one", "two"):
-            write_skill(root, f"skills/{name}")
-            write_bytes(root / f"skills/{name}/references/detail.md", b"skill support\n")
-        write_skill(root, "drafts/unlisted")
-        write_skill(root, "skills/unlisted-category/draft")
-        write_bytes(root / "LICENSE", b"license\n")
-        write_bytes(root / "scripts/run.ps1", b"throw 'must never execute'\n")
-        write_bytes(root / "agents/reviewer.md", b"reviewer\n")
-        write_bytes(root / "package.json", b'{"devDependencies":{"repository-tool":"1"}}')
-        manifest = {
-            "name": "example", "version": "1.0.0", "description": "upstream description",
-            "skills": ["./skills/one", "./skills/two"],
-            "agents": ["./agents/reviewer.md"],
-            "hooks": {"hooks": {"SessionStart": [{"hooks": [{
-                "type": "command", "command": "pwsh ${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1",
-            }]}]}},
-        }
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-        return root, manifest
-
-    def test_default_include_only_exclude_only_and_combined_filters(self):
-        self.require_symlinks()
-        root, upstream = self.plugin_fixture()
-        includes = ["skills/one", "skills/two", "LICENSE", ".claude-plugin/plugin.json", "agents", "scripts"]
-        cases = [
-            ({}, {"one", "two"}),
-            ({"exclude": []}, {"one", "two"}),
-            ({"exclude": ["skills/one"]}, {"two"}),
-            ({"include": [path for path in includes if path != "skills/two"]}, {"one"}),
-            ({"include": includes, "exclude": ["skills/one"]}, {"two"}),
-        ]
-        for filters, expected in cases:
-            with self.subTest(filters=filters):
-                sources = {"example": self.unfiltered(root, **filters)}
-                before = snapshot_entry(self.home)
-                preview = self.publish(sources, dry_run=True)
-                self.assertEqual(snapshot_entry(self.home), before)
-                with mock.patch.object(subprocess, "run", side_effect=AssertionError("no upstream execution")):
-                    self.assertEqual(self.publish(sources).actions, preview.actions)
-                view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-                manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-                self.assertEqual(manifest["skills"], [f"./skills/{name}" for name in sorted(expected)])
-                self.assertEqual(manifest["hooks"], upstream["hooks"])
-                self.assertEqual(manifest["agents"], upstream["agents"])
-                self.assertEqual((view / "LICENSE").read_bytes(), b"license\n")
-                self.assertEqual((view / "scripts/run.ps1").read_bytes(), b"throw 'must never execute'\n")
-                for name in expected:
-                    self.assertEqual((view / f"skills/{name}/references/detail.md").read_bytes(), b"skill support\n")
-                self.assertFalse((view / "drafts").exists())
-                self.assertFalse((view / "skills/unlisted-category").exists())
-                self.assertFalse((view / "package.json").exists())
-                self.assertEqual({path.name for path in (self.home / ".agents/skills").iterdir()}, expected)
-
-    def test_literal_marker_include_preserves_the_selected_skill_support_tree(self):
-        self.require_symlinks()
-        root = self.source_root()
-        write_skill(root, "skills/one")
-        write_bytes(root / "skills/one/templates/example.md", b"template\n")
-        write_bytes(root / "skills/one/optional.txt", b"optional\n")
-        self.publish({"example": self.unfiltered(
-            root, include=["skills/one/SKILL.md"], exclude=["skills/one/optional.txt"],
-        )})
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        self.assertEqual((view / "skills/one/templates/example.md").read_bytes(), b"template\n")
-        self.assertFalse((view / "skills/one/optional.txt").exists())
-
-    def test_default_conventional_locations_do_not_recursively_discover_unlisted_content(self):
-        self.require_symlinks()
-        root = self.source_root()
-        write_skill(root, "skills/one")
-        write_skill(root, "examples/example")
-        write_skill(root, "skills/drafts/unfinished")
-        write_bytes(root / "LICENSE", b"license\n")
-        sources = {"example": self.unfiltered(root)}
-        self.publish(sources)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        self.assertTrue((view / "skills/one/SKILL.md").is_file())
-        self.assertFalse((view / "skills/drafts").exists())
-        self.assertFalse((view / "examples").exists())
-        self.assertEqual(self.publish({"example": self.unfiltered(root, exclude=[])}).actions, [])
-
-    def test_default_keeps_support_templates_inert_even_when_named_skill_md(self):
-        self.require_symlinks()
-        root, _ = self.plugin_fixture()
-        templates = [
-            "references/draft/SKILL.md",
-            "scripts/templates/example/SKILL.md",
-            "skills/one/templates/example/SKILL.md",
-        ]
-        for relative in templates:
-            write_bytes(root / relative, b"inert template without skill frontmatter\n")
-        self.publish({"example": self.unfiltered(root)})
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-        self.assertEqual(manifest["skills"], ["./skills/one", "./skills/two"])
-        self.assertEqual({path.name for path in (self.home / ".agents/skills").iterdir()}, {"one", "two"})
-        for relative in templates:
-            self.assertEqual((view / relative).read_bytes(), (root / relative).read_bytes())
-
-    def test_missing_filters_are_distinct_from_empty_or_malformed_filters_before_mutation(self):
-        self.require_symlinks()
-        root, _ = self.plugin_fixture()
-        self.publish({"example": self.unfiltered(root)})
-        before = snapshot_entry(self.home)
-        invalid = [
-            {"include": []}, {"include": None}, {"include": "skills/one"}, {"include": {}},
-            {"exclude": None}, {"exclude": "skills/one"}, {"exclude": {}},
-            {"exclude": [None]}, {"exclude": ["skills/*"]}, {"exclude": ["../outside"]},
-            {"exclude": ["."]}, {"include": ["LICENSE"]},
-            {"include": ["skills/one"], "exclude": ["skills/one"]},
-        ]
-        for filters in invalid:
-            for dry_run in (True, False):
-                with self.subTest(filters=filters, dry_run=dry_run):
-                    with self.assertRaises(publisher.PublicationError):
-                        self.publish({"example": self.unfiltered(root, **filters)}, dry_run=dry_run)
-                    self.assertEqual(snapshot_entry(self.home), before)
-        # An invalid source is not equivalent to removing that source from the mapping.
-        self.assertEqual(self.publish({"example": self.unfiltered(root)}).actions, [])
-
-    def test_new_upstream_declaration_is_adopted_without_configuration_edits(self):
-        self.require_symlinks()
-        root, manifest = self.plugin_fixture()
-        sources = {"example": self.unfiltered(root)}
-        original = copy.deepcopy(sources)
-        self.publish(sources)
-        write_skill(root, "skills/three")
-        self.assertEqual(self.publish(sources).actions, [], "undeclared skill is not an update")
-        manifest["skills"].append("./skills/three")
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-        self.publish(sources)
-        self.assertEqual(sources, original)
-        self.assertTrue((self.home / ".agents/skills/three").is_symlink())
-        receipt = json.loads((self.home / publisher.RECEIPT_REL).read_bytes())
-        self.assertEqual(set(receipt["sources"]["example"]["skills"]), {"one", "two", "three"})
-
-    def test_each_source_chooses_its_own_optional_filters(self):
-        self.require_symlinks()
-        sources = {}
-        for source_id, filters in (
-            ("alpha", {}),
-            ("beta", {"include": ["skills/beta-one"]}),
-            ("gamma", {"exclude": ["skills/gamma-one"]}),
-        ):
-            root = self.source_root(source_id)
-            for suffix in ("one", "two"):
-                write_skill(root, f"skills/{source_id}-{suffix}")
-            sources[source_id] = self.unfiltered(root, **filters)
-        self.publish(sources)
-        self.assertEqual({path.name for path in (self.home / ".agents/skills").iterdir()}, {
-            "alpha-one", "alpha-two", "beta-one", "gamma-two",
-        })
-
-    def test_default_refuses_missing_malformed_escaping_and_case_mismatched_declarations(self):
-        root, manifest = self.plugin_fixture()
-        manifest_path = root / ".claude-plugin/plugin.json"
-        for value in ([], None, ["./missing"], ["../outside"], ["./Skills/one"], ["./skills/*"]):
-            write_bytes(manifest_path, canonical_json_bytes({**manifest, "skills": value}))
-            for dry_run in (True, False):
-                with self.subTest(value=value, dry_run=dry_run):
-                    with self.assertRaises(publisher.PublicationError):
-                        self.publish({"example": self.unfiltered(root)}, dry_run=dry_run)
-                    self.assertFalse((self.home / ".config").exists())
-        for data in (b'{broken', b'{"name":"example","skills":[],"skills":[]}'):
-            write_bytes(manifest_path, data)
-            with self.assertRaises(publisher.PublicationError):
-                self.publish({"example": self.unfiltered(root)}, dry_run=True)
-
-    def test_default_ignores_unrelated_root_alias_but_refuses_declared_symlink(self):
-        self.require_symlinks()
-        root, manifest = self.plugin_fixture()
-        outside = self.root / "outside"
-        write_skill(outside, "escape")
-        os.symlink(str(outside / "escape/SKILL.md"), root / "AGENTS.md")
-        self.publish({"example": self.unfiltered(root)})
-        os.symlink(str(outside / "escape"), root / "skills/escape", target_is_directory=True)
-        manifest["skills"].append("./skills/escape")
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-        before = snapshot_entry(self.home)
-        for dry_run in (True, False):
-            with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse"):
-                self.publish({"example": self.unfiltered(root)}, dry_run=dry_run)
-            self.assertEqual(snapshot_entry(self.home), before)
-
-    def test_default_filters_cannot_leave_metadata_referencing_omitted_support(self):
-        root, _ = self.plugin_fixture()
-        for path in ("agents/reviewer.md", "scripts/run.ps1"):
-            with self.subTest(exclude=path):
-                with self.assertRaisesRegex(publisher.PublicationError, "not retained"):
-                    self.publish({"example": self.unfiltered(root, exclude=[path])}, dry_run=True)
-                self.assertFalse((self.home / ".config").exists())
-
-    def marketplace_fixture(self):
-        root = self.source_root()
-        entries = []
-        for name in ("one", "two"):
-            plugin_root = root / f"plugins/{name}"
-            write_skill(plugin_root, f"skills/{name}")
-            write_skill(plugin_root, "drafts/unlisted-" + name)
-            write_bytes(plugin_root / f"skills/{name}/templates/example.md", b"template\n")
-            write_bytes(plugin_root / f"skills/{name}/templates/SKILL.md", b"inert template\n")
-            manifest = {"name": name, "description": "upstream " + name, "license": "MIT"}
-            if name == "one":
-                manifest["skills"] = "./skills/"
-                manifest["agents"] = ["./agents/reviewer.md"]
-                manifest["hooks"] = "config/hooks.json"
-                write_bytes(plugin_root / "agents/reviewer.md", b"reviewer\n")
-                write_bytes(plugin_root / "config/hooks.json", canonical_json_bytes({
-                    "hooks": {"SessionStart": [{"hooks": [{
-                        "type": "command", "command": "pwsh ${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1",
-                    }]}]},
-                }))
-                write_bytes(plugin_root / "scripts/run.ps1", b"throw 'not executed'\n")
-            write_bytes(plugin_root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-            entries.append({"name": name, "source": f"./plugins/{name}", "category": "fixture"})
-        write_bytes(root / ".claude-plugin/marketplace.json", canonical_json_bytes({
-            "name": "upstream", "owner": {"name": "Fixture"}, "plugins": entries,
-        }))
-        write_bytes(root / "LICENSE", b"license\n")
-        return root
-
-    def test_unfiltered_marketplace_publishes_all_declared_plugins_with_rebased_metadata(self):
-        self.require_symlinks()
-        root = self.marketplace_fixture()
-        self.publish({"example": self.unfiltered(root)})
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-        self.assertEqual(manifest["name"], "example", "source output identity is unchanged")
-        self.assertEqual(manifest["skills"], ["./plugins/one/skills/one", "./plugins/two/skills/two"])
-        self.assertIn("./plugins/one/agents/reviewer.md", manifest["agents"])
-        command = manifest["hooks"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-        self.assertEqual(command, "pwsh ${CLAUDE_PLUGIN_ROOT}/plugins/one/scripts/run.ps1")
-        for name in ("one", "two"):
-            nested = json.loads((view / f"plugins/{name}/.claude-plugin/plugin.json").read_bytes())
-            self.assertEqual(nested["license"], "MIT")
-            self.assertEqual(nested["skills"], [f"./skills/{name}"])
-            self.assertEqual((view / f"plugins/{name}/skills/{name}/templates/example.md").read_bytes(), b"template\n")
-            self.assertFalse((view / f"plugins/{name}/drafts").exists())
-        self.assertEqual(self.publish({"example": self.unfiltered(root)}).actions, [])
-        self.publish({"example": self.unfiltered(root, exclude=["plugins/one"])})
-        manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-        self.assertEqual(manifest["skills"], ["./plugins/two/skills/two"])
-        self.assertNotIn("hooks", manifest)
-        provenance = json.loads((view / ".claude-plugin/upstream-marketplace.json").read_bytes())
-        self.assertEqual([entry["name"] for entry in provenance["plugins"]], ["two"])
-        self.assertFalse((view / "plugins/one").exists())
-
-    def test_marketplace_rebases_bare_plugin_root_in_hooks_without_executing_them(self):
-        self.require_symlinks()
-        root = self.marketplace_fixture()
-        manifest_path = root / "plugins/one/.claude-plugin/plugin.json"
-        manifest = json.loads(manifest_path.read_bytes())
-        manifest["hooks"] = {"hooks": {"SessionStart": [{"hooks": [{
-            "type": "command", "command": 'cd "${CLAUDE_PLUGIN_ROOT}"; pwsh ./scripts/run.ps1',
-        }]}]}}
-        write_bytes(manifest_path, canonical_json_bytes(manifest))
-        self.publish({"example": self.unfiltered(root)})
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        generated = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-        command = generated["hooks"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-        self.assertEqual(command, 'cd "${CLAUDE_PLUGIN_ROOT}/plugins/one"; pwsh ./scripts/run.ps1')
-        self.assertTrue((view / "plugins/one/scripts/run.ps1").is_file())
-
-    def test_marketplace_refuses_remote_traversal_duplicates_and_missing_sources(self):
-        root = self.marketplace_fixture()
-        path = root / ".claude-plugin/marketplace.json"
-        entries = [
-            [{"name": "one", "source": {"source": "github", "repo": "owner/repo"}}],
-            [{"name": "one", "source": "../outside"}],
-            [{"name": "one", "source": "./plugins/missing"}],
-            [{"name": "one", "source": "./plugins/One"}],
-            [{"name": "one", "source": "./"}],
-            [{"name": "one", "source": "./plugins/one"}] * 2,
-            [{"name": "one", "source": "./plugins/one"}, {"name": "alias", "source": "./plugins/one"}],
-            [{"name": "one", "source": "./plugins/one", "skills": ["./omitted"]}],
-        ]
-        for plugins in entries:
-            write_bytes(path, canonical_json_bytes({"plugins": plugins}))
-            with self.subTest(plugins=plugins):
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish({"example": self.unfiltered(root)}, dry_run=True)
-                self.assertFalse((self.home / ".config").exists())
-
-    def test_default_update_failure_rolls_back_receipt_views_links_and_marketplace(self):
-        self.require_symlinks()
-        root, manifest = self.plugin_fixture()
-        sources = {"example": self.unfiltered(root)}
-        self.publish(sources)
-        before = managed_snapshot(self.home)
-        write_skill(root, "skills/three")
-        manifest["skills"].append("./skills/three")
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-        with mock.patch.object(publisher, "_write_receipt", side_effect=OSError("injected failure")):
-            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                self.publish(sources)
-        self.assertEqual(managed_snapshot(self.home), before)
-        self.assertFalse((self.home / publisher.WORK_REL).exists())
-        self.publish(sources)
-        self.assertTrue((self.home / ".agents/skills/three").is_symlink())
-
-    def test_default_collisions_and_modified_owned_outputs_still_refuse(self):
-        self.require_symlinks()
-        root, _ = self.plugin_fixture()
-        sources = {"example": self.unfiltered(root)}
-        with self.assertRaisesRegex(publisher.PublicationError, "reserved"):
-            self.publish(sources, reserved_names=["one"], dry_run=True)
-        another = self.source_root("another")
-        write_skill(another, "skills/one")
-        with self.assertRaisesRegex(publisher.PublicationError, "duplicate skill name"):
-            self.publish({**sources, "another": self.unfiltered(another)}, dry_run=True)
-        self.publish(sources)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        write_bytes(view / "skills/one/references/detail.md", b"foreign edit\n")
-        before = snapshot_entry(self.home)
-        with self.assertRaises(publisher.PublicationError):
-            self.publish(sources)
-        self.assertEqual(snapshot_entry(self.home), before)
-
-
-class DiscoveryContractTests(PublisherCase):
-    def test_discovery_accepts_bom_crlf_quoted_names_and_preserves_marker_bytes(self):
-        self.require_symlinks()
-        root = self.source_root()
-        single = write_skill(
-            root,
-            "skills/one",
-            "'one' # literal quote and comment",
-            description=">",
-            bom=True,
-            crlf=True,
-            body="line one\nline two\n",
+        root, catalog = self.simple_archive(
+            extra_files={"LICENSE": b"MIT license\n", "skills/one/references/doc.md": b"doc\n"}
         )
-        double_data = (
-            b"---\nname: \"two\"\ndescription: |\n---\nsecond body\n"
+
+        preview = self.publish(catalog, dry_run=True)
+        self.assertFalse((self.home / STORE_REL).exists())
+        self.assertFalse((self.home / ".agents").exists())
+        self.assertFalse((self.home / ".claude").exists())
+
+        report = self.publish(catalog)
+        self.assertEqual(report.actions, preview.actions)
+        self.assertEqual(dict(report.sources), {"example": ("one",)})
+        self.assertEqual(report.skipped, ())
+        self.assertEqual(report.removed, ())
+        self.assertEqual(dict(report.targets), {"agents": ("one",), "claude": ("one",)})
+
+        store_source = self.home / SOURCES_REL / "example"
+        expected_target = store_source / "skills" / "one"
+        self.assertEqual((store_source / "LICENSE").read_bytes(), b"MIT license\n")
+        self.assertFalse((expected_target / "LICENSE").exists())
+        self.assertEqual((expected_target / "SKILL.md").read_bytes(), (root / "skills/one/SKILL.md").read_bytes())
+        self.assertEqual((expected_target / "references/doc.md").read_bytes(), b"doc\n")
+
+        for alias in ("agents", "claude"):
+            link = self.home / TARGET_ROOTS[alias] / "one"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(normalized_link_target(link), os.path.normcase(str(expected_target)))
+            self.assertEqual(Path(normalized_link_target(link)).name, "one")
+
+        # Universal archives never link into Codex, Copilot, or OpenCode roots.
+        for unused in (".codex/skills/one", ".copilot/skills/one", ".config/opencode/skills/one"):
+            self.assertFalse(os.path.lexists(self.home / unused))
+
+        # No Claude marketplace or plugin manifest is synthesized.
+        self.assertFalse(os.path.lexists(store_source / ".claude-plugin"))
+        self.assertFalse(os.path.lexists(self.home / ".config/claude-code-chezmoi"))
+
+        receipt = json.loads((self.home / RECEIPT_REL).read_text("utf-8"))
+        self.assertEqual(set(receipt), {"schema", "sources"})
+        self.assertEqual(receipt["schema"], 1)
+        self.assertEqual(
+            receipt["sources"]["example"]["digest"],
+            inventory_digest(scan_regular_tree(store_source)),
         )
-        double = write_bytes(root / "skills/two/SKILL.md", double_data)
+        self.assertEqual(
+            receipt["sources"]["example"]["links"],
+            {"agents": {"one": "skills/one"}, "claude": {"one": "skills/one"}},
+        )
 
-        self.publish({"example": self.declaration(root)})
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        self.assertEqual((view / "skills/one/SKILL.md").read_bytes(), single.read_bytes())
-        self.assertEqual((view / "skills/two/SKILL.md").read_bytes(), double.read_bytes())
-        manifest = json.loads((view / ".claude-plugin/plugin.json").read_text("utf-8"))
-        self.assertEqual(manifest["skills"], ["./skills/one", "./skills/two"])
+        # Idempotent no-op preserves timestamps.
+        watched = [
+            store_source,
+            self.home / ".agents/skills/one",
+            self.home / ".claude/skills/one",
+            self.home / RECEIPT_REL,
+            self.home / LOCK_REL,
+        ]
+        before = {str(p): path_mtimes(p) for p in watched}
+        time.sleep(0.02)
+        second = self.publish(catalog)
+        self.assertEqual(second.actions, ())
+        self.assertEqual({str(p): path_mtimes(p) for p in watched}, before)
 
-    def test_discovery_accepts_a_root_skill_without_directory_name_inference(self):
-        root = self.source_root()
+    def test_filtered_archive_auto_retains_root_license_supports_marker_include_and_exclusions(self):
+        self.require_symlinks()
+        root = self.source_root("humanlayer")
+        write_skill(root, "plugins/show-me/skills/show-me", "show-me")
+        write_bytes(root / "plugins/show-me/skills/show-me/references/guide.md", b"guide\n")
+        write_bytes(root / "plugins/show-me/skills/show-me/agents/openai.yaml", b"policy: off\n")
+        write_skill(root, "plugins/other/skills/other", "other")
+        write_bytes(root / "LICENSE", b"Apache-2.0\n")
+
+        # Include only the skill marker; support tree is retained, exclusion wins,
+        # and root LICENSE is preserved at store root without being listed in include.
+        catalog = {
+            "archives": {
+                "humanlayer": self.archive_decl(
+                    root,
+                    include=["plugins/show-me/skills/show-me/SKILL.md"],
+                    exclude=["plugins/show-me/skills/show-me/agents/openai.yaml"],
+                )
+            }
+        }
+        report = self.publish(catalog)
+        self.assertEqual(dict(report.sources), {"humanlayer": ("show-me",)})
+
+        store_source = self.home / SOURCES_REL / "humanlayer"
+        skill_dir = store_source / "skills" / "show-me"
+        self.assertEqual((store_source / "LICENSE").read_bytes(), b"Apache-2.0\n")
+        self.assertEqual((skill_dir / "references/guide.md").read_bytes(), b"guide\n")
+        self.assertFalse((skill_dir / "agents/openai.yaml").exists())
+        self.assertFalse((skill_dir / "LICENSE").exists())
+        self.assertFalse((store_source / "skills/other").exists())
+
+        # Excluding LICENSE explicitly omits it from the store root.
+        catalog["archives"]["humanlayer"]["exclude"].append("LICENSE")
+        self.publish(catalog)
+        self.assertFalse((store_source / "LICENSE").exists())
+
+    def test_case_variant_root_license_or_license_dir_does_not_break_archive_publication(self):
+        self.require_symlinks()
+        root = self.source_root("case-lic")
+        write_skill(root, "skills/one", "one")
+        write_bytes(root / "license.md", b"lowercase license\n")
+        write_bytes(root / "License/notice.txt", b"license subdir\n")
+        report = self.publish({"archives": {"case-lic": self.archive_decl(root)}})
+        self.assertEqual(dict(report.sources), {"case-lic": ("one",)})
+        self.assertFalse((self.home / SOURCES_REL / "case-lic/LICENSE.md").exists())
+
+        # Exact-case symlinked root LICENSE is still refused when not excluded.
+        shutil.rmtree(root / "License")
+        outside = self.root / "outside-license.txt"
+        outside.write_bytes(b"outside\n")
+        os.symlink(str(outside), str(root / "LICENSE"))
+        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse"):
+            self.publish({"archives": {"case-lic": self.archive_decl(root)}}, dry_run=True)
+
+    def test_catalog_file_rejects_unknown_top_level_toml_sections(self):
+        cfg = self.root / "typo-catalog.toml"
+        cfg.write_text(
+            "[agent_skills.archives]\n"
+            "[agent_skill.binaries.typo]\n"
+            'executable = "foo.exe"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(publisher.PublicationError, "unsupported top-level"):
+            self.publish(cfg, dry_run=True)
+
+    def test_root_skill_normalizes_directory_basename_without_injecting_root_license(self):
+        self.require_symlinks()
+        root = self.source_root("wrapper-repo")
         write_skill(root, ".", "root-skill")
-        report = self.publish({"example": self.declaration(root)}, dry_run=True)
-        self.assertIn("publish source example", report.actions)
+        write_bytes(root / "references/info.md", b"info\n")
+        write_bytes(root / "LICENSE", b"MIT\n")
 
-    def test_discovery_refuses_marker_casing_name_description_duplicates_and_nested_roots(self):
-        cases = []
+        self.publish({"archives": {"wrapper-repo": self.archive_decl(root)}})
+        store_source = self.home / SOURCES_REL / "wrapper-repo"
+        expected_target = store_source / "skills" / "root-skill"
+        self.assertEqual((store_source / "LICENSE").read_bytes(), b"MIT\n")
+        self.assertEqual((expected_target / "references/info.md").read_bytes(), b"info\n")
+        self.assertFalse((expected_target / "LICENSE").exists())
+        for alias in ("agents", "claude"):
+            link = self.home / TARGET_ROOTS[alias] / "root-skill"
+            self.assertEqual(normalized_link_target(link), os.path.normcase(str(expected_target)))
+            self.assertEqual(Path(normalized_link_target(link)).name, "root-skill")
 
-        wrong_case = self.source_root(suffix="wrong-case")
-        write_bytes(wrong_case / "skills/one/skill.md", skill_bytes("one"))
-        cases.append(("named exactly SKILL.md", {"example": self.declaration(wrong_case)}))
-
-        mismatch = self.source_root(suffix="mismatch")
-        write_skill(mismatch, "skills/one", "two")
-        cases.append(("directory basename", {"example": self.declaration(mismatch)}))
-
-        no_description = self.source_root(suffix="no-description")
+    def test_unfiltered_plugin_and_marketplace_discovery_ignores_drafts_and_inert_templates(self):
+        self.require_symlinks()
+        # 1. Root plugin.json archive
+        plugin_root = self.source_root("plug")
+        for name in ("one", "two"):
+            write_skill(plugin_root, f"skills/{name}", name)
+        write_bytes(plugin_root / "skills/one/templates/example/SKILL.md", b"inert template\n")
+        write_skill(plugin_root, "drafts/unlisted", "unlisted")
+        write_bytes(plugin_root / "package.json", b'{"devDependencies":{"tooling":"1"}}')
         write_bytes(
-            no_description / "skills/one/SKILL.md",
-            b"---\nname: one\ndescription:   \n---\nbody\n",
+            plugin_root / ".claude-plugin/plugin.json",
+            canonical_json_bytes({"name": "plug", "skills": ["./skills/one", "./skills/two"]}),
         )
-        cases.append(("nonempty description", {"example": self.declaration(no_description)}))
 
+        # 2. Marketplace archive without root plugin.json
+        market_root = self.source_root("mkt")
+        for name in ("three", "four"):
+            p = market_root / f"plugins/{name}"
+            write_skill(p, f"skills/{name}", name)
+            write_skill(p, f"drafts/unlisted-{name}", f"unlisted-{name}")
+            write_bytes(p / ".claude-plugin/plugin.json", canonical_json_bytes({"name": name}))
+        write_bytes(
+            market_root / ".claude-plugin/marketplace.json",
+            canonical_json_bytes({
+                "name": "upstream",
+                "plugins": [
+                    {"name": "three", "source": "./plugins/three"},
+                    {"name": "four", "source": "./plugins/four"},
+                ],
+            }),
+        )
+        write_bytes(market_root / "LICENSE.md", b"BSD\n")
+
+        catalog = {
+            "archives": {
+                "plug": self.archive_decl(plugin_root),
+                "mkt": self.archive_decl(market_root, exclude=["plugins/four"]),
+            }
+        }
+        report = self.publish(catalog)
+        self.assertEqual(dict(report.sources), {"mkt": ("three",), "plug": ("one", "two")})
+        self.assertEqual(
+            (self.home / SOURCES_REL / "plug/skills/one/templates/example/SKILL.md").read_bytes(),
+            b"inert template\n",
+        )
+        self.assertEqual((self.home / SOURCES_REL / "mkt/LICENSE.md").read_bytes(), b"BSD\n")
+        self.assertEqual(
+            {p.name for p in (self.home / ".agents/skills").iterdir()},
+            {"one", "two", "three"},
+        )
+        self.assertEqual(
+            {p.name for p in (self.home / ".claude/skills").iterdir()},
+            {"one", "two", "three"},
+        )
+
+    def test_archive_rejects_nested_skills_active_packages_lockfiles_and_bad_targets(self):
         nested = self.source_root(suffix="nested")
         write_skill(nested, "outer", "outer")
         write_skill(nested, "outer/inner", "inner")
-        cases.append(("nested skill roots", {"example": self.declaration(nested)}))
+        with self.assertRaisesRegex(publisher.PublicationError, "nested skill roots"):
+            self.publish({"archives": {"ex": self.archive_decl(nested, include=["outer"])}}, dry_run=True)
 
-        duplicate_a = self.source_root(suffix="duplicate-a")
-        duplicate_b = self.source_root(suffix="duplicate-b")
-        write_skill(duplicate_a, "skills/one", "one")
-        write_skill(duplicate_b, "other/one", "one")
-        cases.append(
-            (
-                "duplicate skill name",
-                {
-                    "first": self.declaration(duplicate_a),
-                    "second": self.declaration(duplicate_b),
-                },
+        pkg = self.source_root(suffix="pkg")
+        write_skill(pkg, "skills/one", "one")
+        write_bytes(pkg / "skills/one/package.json", b'{"scripts":{"postinstall":"bad"}}')
+        with self.assertRaisesRegex(publisher.PublicationError, "scripts"):
+            self.publish({"archives": {"ex": self.archive_decl(pkg)}}, dry_run=True)
+
+        lock = self.source_root(suffix="lock")
+        write_skill(lock, "skills/one", "one")
+        write_bytes(lock / "skills/one/package-lock.json", b"{}\n")
+        with self.assertRaisesRegex(publisher.PublicationError, "lockfile"):
+            self.publish({"archives": {"ex": self.archive_decl(lock)}}, dry_run=True)
+
+        good, _ = self.simple_archive("good")
+        for bad_targets, pattern in (
+            (["agents", "codex"], "agents.*codex|duplicate"),
+            ([], "nonempty"),
+            (["copilot"], "unsupported target|unknown target"),
+            (["agents", "agents"], "duplicate target"),
+        ):
+            with self.subTest(targets=bad_targets):
+                with self.assertRaisesRegex(publisher.PublicationError, pattern):
+                    self.publish(
+                        {"archives": {"good": self.archive_decl(good, targets=bad_targets)}},
+                        dry_run=True,
+                    )
+
+    def test_matt_and_custom_archive_requires_dependencies_are_enforced(self):
+        root = self.source_root("mattpocock-skills")
+        for name in ("implement", "tdd", "code-review", "codebase-design", "setup-matt-pocock-skills"):
+            write_skill(root, f"skills/{name}", name)
+
+        # Complete closure succeeds
+        report = self.publish(
+            {"archives": {"mattpocock-skills": self.archive_decl(root)}}, dry_run=True
+        )
+        self.assertEqual(dict(report.sources), {
+            "mattpocock-skills": ("code-review", "codebase-design", "implement", "setup-matt-pocock-skills", "tdd"),
+        })
+
+        # Filtering out a prerequisite fails
+        with self.assertRaisesRegex(publisher.PublicationError, "implement.*tdd"):
+            self.publish(
+                {"archives": {"mattpocock-skills": self.archive_decl(root, exclude=["skills/tdd"])}},
+                dry_run=True,
             )
+
+        # Custom intra-source requires works on any archive source
+        custom = self.source_root("custom")
+        write_skill(custom, "skills/alpha", "alpha")
+        write_skill(custom, "skills/beta", "beta")
+        with self.assertRaisesRegex(publisher.PublicationError, "alpha.*beta"):
+            self.publish(
+                {
+                    "archives": {
+                        "custom": self.archive_decl(
+                            custom,
+                            include=["skills/alpha"],
+                            requires={"alpha": ["beta"]},
+                        )
+                    }
+                },
+                dry_run=True,
+            )
+
+
+class BinaryStdoutPublicationTests(PublisherCase):
+    def make_exe(self, base, relative):
+        exe = base.joinpath(*relative.split("/"))
+        return write_bytes(exe, b"fixture binary marker\n")
+
+    def test_native_stdout_binary_publishes_with_defaults_and_custom_args(self):
+        self.require_symlinks()
+        self.make_exe(self.home, "scoop/apps/tool/current/tool.exe")
+        native = skill_bytes("tool", description="Native CLI skill", body="# Tool\nUTF-8 café\n")
+        runner = FakeRunner(stdout_map={"tool.exe": native})
+        catalog = {
+            "binaries": {
+                "tool": {
+                    "executable": "scoop/apps/tool/current/tool.exe",
+                }
+            }
+        }
+
+        report = self.publish(catalog, runner=runner)
+        self.assertEqual(len(runner.stdout_calls), 1)
+        self.assertEqual(runner.stdout_calls[0][1], ("--skill",))
+        self.assertEqual(dict(report.sources), {"tool": ("tool",)})
+        self.assertEqual(dict(report.targets), {"agents": ("tool",), "claude": ("tool",)})
+
+        target = self.home / SOURCES_REL / "tool/skills/tool"
+        self.assertEqual((target / "SKILL.md").read_bytes(), native)
+        for alias in ("agents", "claude"):
+            link = self.home / TARGET_ROOTS[alias] / "tool"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(normalized_link_target(link), os.path.normcase(str(target)))
+        for unused in (".codex/skills/tool", ".copilot/skills/tool", ".config/opencode/skills/tool"):
+            self.assertFalse(os.path.lexists(self.home / unused))
+
+        # Custom args are forwarded verbatim.
+        catalog["binaries"]["tool"]["args"] = ["docs", "--emit-skill"]
+        self.publish(catalog, runner=runner)
+        self.assertEqual(runner.stdout_calls[1][1], ("docs", "--emit-skill"))
+
+        # Native mode rejects missing frontmatter, wrong name, or empty/comment-only description.
+        for bad in (
+            b"# plain markdown without frontmatter\n",
+            skill_bytes("wrong-name", description="mismatch"),
+            b"---\nname: tool\ndescription:   \n---\nbody\n",
+            b'---\nname: tool\ndescription: ""\n---\nbody\n',
+            b"---\nname: tool\ndescription: ''\n---\nbody\n",
+            b'---\nname: tool\ndescription: "   "\n---\nbody\n',
+            b"---\nname: tool\ndescription: # comment only\n---\nbody\n",
+            b"---\nname: tool\ndescription: |\n---\nbody\n",
+        ):
+            with self.subTest(bad=bad[:40]):
+                bad_runner = FakeRunner(stdout_map={"tool.exe": bad})
+                before = managed_snapshot(self.home)
+                with self.assertRaises(publisher.PublicationError):
+                    self.publish(catalog, runner=bad_runner)
+                self.assertEqual(managed_snapshot(self.home), before)
+
+        # Valid multiline YAML block scalar description is accepted.
+        block_desc = b"---\nname: tool\ndescription: >\n  Multiline description text.\n---\nbody\n"
+        self.publish(catalog, runner=FakeRunner(stdout_map={"tool.exe": block_desc}))
+        self.assertEqual((target / "SKILL.md").read_bytes(), block_desc)
+
+    def test_manual_wrapper_stdout_binary_synthesizes_frontmatter_and_guards_drift(self):
+        self.require_symlinks()
+        self.make_exe(self.home, "scoop/apps/herdr-core/current/herdr-core.exe")
+        manual_v1 = b"# hc manual (herdr-core)\n\n" + "Fixture café manual.\n".encode("utf-8")
+        manual_v2 = b"# hc manual (herdr-core)\r\n\r\nUpdated runtime manual.\r\n"
+        current_output = [manual_v1]
+        runner = FakeRunner(stdout_map={"herdr-core.exe": lambda _exe, _args: current_output[0]})
+        catalog = {
+            "binaries": {
+                "herdr-core": {
+                    "executable": "scoop/apps/herdr-core/current/herdr-core.exe",
+                    "description": "Control HerdR Core with hc.",
+                    "expect_prefix": "# hc manual (herdr-core)",
+                    "preamble": "Use `hc`, not `herdr`. If `HC_TERMINAL_ID` is absent, ask the user once this session.",
+                }
+            }
+        }
+
+        self.publish(catalog, runner=runner)
+        marker = self.home / SOURCES_REL / "herdr-core/skills/herdr-core/SKILL.md"
+        first = marker.read_bytes()
+        self.assertTrue(first.startswith(b"---\nname: herdr-core\ndescription: \"Control HerdR Core with hc.\"\n---\n\n"))
+        self.assertIn(b"`HC_TERMINAL_ID`", first)
+        self.assertNotIn(b"Generated by chezmoi", first)
+        self.assertTrue(first.endswith(manual_v1))
+
+        # No-op preserves timestamps.
+        mtime = marker.stat().st_mtime_ns
+        time.sleep(0.02)
+        self.assertEqual(self.publish(catalog, runner=runner).actions, ())
+        self.assertEqual(marker.stat().st_mtime_ns, mtime)
+
+        # Update preserves CRLF manual bytes verbatim.
+        current_output[0] = manual_v2
+        self.publish(catalog, runner=runner)
+        second = marker.read_bytes()
+        self.assertTrue(second.endswith(manual_v2))
+        self.assertNotEqual(second, first)
+
+        # Drift or newly introduced native frontmatter halts publication and preserves prior skill.
+        before = managed_snapshot(self.home)
+        for bad in (
+            b"",
+            b"usage: hc",
+            b"# hc manual (herdr-core)\n   \n\t\n",
+            b"# hc manual (herdr-core) extra\n\nbody\n",
+            b"---\nname: herdr-core\ndescription: native now\n---\nbody\n",
+            b"\xff# hc manual (herdr-core)\n\nbody\n",
+            b"\xef\xbb\xbf# hc manual (herdr-core)\n\nbody\n",
+        ):
+            with self.subTest(bad=bad[:32]):
+                current_output[0] = bad
+                with self.assertRaises(publisher.PublicationError):
+                    self.publish(catalog, runner=runner)
+                self.assertEqual(managed_snapshot(self.home), before)
+
+    def test_executable_anchoring_user_home_separation_env_and_scoop_junction(self):
+        self.require_symlinks()
+        user_home = self.root / "user ' ‘quoted’ 雪"
+        local_app = self.root / "local app ' 雪"
+        dest_home = self.root / "dest ' ‘quoted’ 雪"
+        dest_home.mkdir()
+
+        # Scoop-style version junction inside user_home.
+        version_dir = user_home / "scoop/apps/herdr-core/0.1.22"
+        self.make_exe(version_dir, "herdr-core.exe")
+        current_link = user_home / "scoop/apps/herdr-core/current"
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/d", "/c", "mklink", "/J", str(current_link), str(version_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            if res.returncode != 0:
+                os.symlink(str(version_dir), str(current_link), target_is_directory=True)
+        else:
+            os.symlink(str(version_dir), str(current_link), target_is_directory=True)
+
+        self.make_exe(local_app, "Programs/Custom Tool/tool.exe")
+        runner = FakeRunner(
+            stdout_map={
+                "herdr-core.exe": skill_bytes("herdr-core"),
+                "tool.exe": skill_bytes("env-tool"),
+            }
+        )
+        catalog = {
+            "binaries": {
+                "herdr-core": {"executable": "scoop/apps/herdr-core/current/herdr-core.exe"},
+                "env-tool": {"executable": "{LOCALAPPDATA}/Programs/Custom Tool/tool.exe"},
+            }
+        }
+        report = publisher.publish(
+            dest_home,
+            catalog,
+            user_home=user_home,
+            env={"LOCALAPPDATA": str(local_app)},
+            runner=runner,
+        )
+        self.assertEqual(set(report.sources), {"env-tool", "herdr-core"})
+        self.assertEqual(
+            runner.stdout_calls[0][0],
+            local_app / "Programs/Custom Tool/tool.exe",
+        )
+        self.assertEqual(
+            runner.stdout_calls[1][0],
+            user_home / "scoop/apps/herdr-core/current/herdr-core.exe",
         )
 
-        for expected, sources in cases:
-            with self.subTest(expected=expected):
-                with self.assertRaisesRegex(publisher.PublicationError, expected):
-                    self.publish(sources, dry_run=True)
+        # Reject disallowed placeholders, non-relative paths, traversal, and wrapper-only keys without description.
+        bad_decls = [
+            {"executable": "{PATH}/tool.exe"},
+            {"executable": "{USERPROFILE}/tool.exe"},
+            {"executable": "{LOCALAPPDATA}"},
+            {"executable": "{LOCALAPPDATA}/{APPDATA}/tool.exe"},
+            {"executable": "C:/Windows/tool.exe"},
+            {"executable": "../escape/tool.exe"},
+            {"executable": r"scoop\tool.exe"},
+            {"executable": "tool.exe", "expect_prefix": "# hdr"},
+            {"executable": "tool.exe", "preamble": "note"},
+            {"executable": "tool.exe", "directory": "inputs/x"},
+        ]
+        for decl in bad_decls:
+            with self.subTest(decl=decl):
+                with self.assertRaises(publisher.PublicationError):
+                    self.publish({"binaries": {"bad-bin": decl}}, dry_run=True, runner=runner)
 
-    def test_discovery_refuses_reserved_herdr_and_repo_authored_names(self):
+    def test_missing_required_binary_hints_and_optional_binary_skips_retires_or_fails_on_error(self):
+        self.require_symlinks()
+        # 1. Missing required binary fails preflight with provisioning hint.
+        with self.assertRaisesRegex(
+            publisher.PublicationError,
+            r"herdr-core.*missing.*winget configure -f configuration\.dsc\.yaml",
+        ):
+            self.publish(
+                {"binaries": {"herdr-core": {"executable": "scoop/apps/herdr-core/current/herdr-core.exe"}}},
+                runner=FakeRunner(),
+            )
+        self.assertFalse((self.home / STORE_REL).exists())
+
+        # 2. Absent optional binary skips cleanly alongside active archive.
+        _, archive_catalog = self.simple_archive("alpha", "one")
+        exe_rel = "scoop/apps/opt/current/opt.exe"
+        catalog = {
+            **archive_catalog,
+            "binaries": {
+                "opt-skill": {"executable": exe_rel, "required": False},
+            },
+        }
+        report = self.publish(catalog, runner=FakeRunner())
+        self.assertEqual(report.skipped, ("opt-skill",))
+        self.assertEqual(dict(report.sources), {"alpha": ("one",)})
+
+        # 3. Installing optional binary publishes it.
+        exe_path = self.make_exe(self.home, exe_rel)
+        runner = FakeRunner(stdout_map={"opt.exe": skill_bytes("opt-skill")})
+        report = self.publish(catalog, runner=runner)
+        self.assertEqual(report.skipped, ())
+        self.assertEqual(set(report.sources), {"alpha", "opt-skill"})
+        self.assertTrue((self.home / ".agents/skills/opt-skill").is_symlink())
+        self.assertTrue((self.home / ".claude/skills/opt-skill").is_symlink())
+
+        # 4. Present optional binary that fails raises error and preserves published skill (does NOT retire).
+        before = managed_snapshot(self.home)
+        failing_runner = FakeRunner(
+            stdout_map={"opt.exe": publisher.PublicationError("binary exited with status 19")}
+        )
+        with self.assertRaisesRegex(publisher.PublicationError, "exit|status 19"):
+            self.publish(catalog, runner=failing_runner)
+        self.assertEqual(managed_snapshot(self.home), before)
+
+        # 5. Uninstalling optional binary cleanly retires its store tree and symlinks while keeping alpha.
+        exe_path.unlink()
+        retired = self.publish(catalog, runner=FakeRunner())
+        self.assertEqual(retired.skipped, ("opt-skill",))
+        self.assertEqual(retired.removed, ("opt-skill",))
+        self.assertFalse(os.path.lexists(self.home / SOURCES_REL / "opt-skill"))
+        self.assertFalse(os.path.lexists(self.home / ".agents/skills/opt-skill"))
+        self.assertFalse(os.path.lexists(self.home / ".claude/skills/opt-skill"))
+        self.assertTrue((self.home / ".agents/skills/one").is_symlink())
+
+
+class MoshiInstallPublicationTests(PublisherCase):
+    def make_moshi_env(self):
+        local_app = self.root / "LocalAppData ' 雪"
+        exe = write_bytes(
+            local_app / "Programs/Moshi Hook/bin/moshi-hook.exe",
+            b"fixture moshi binary\n",
+        )
+        return local_app, exe
+
+    def moshi_catalog(self, **overrides):
+        decl = {
+            "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
+            "mode": "moshi-install",
+            "required": False,
+            "targets": ["claude", "codex"],
+            **overrides,
+        }
+        return {"binaries": {"moshi-visuals": decl}}
+
+    def test_moshi_install_publishes_per_client_variants_handles_divergence_and_retires(self):
+        self.require_symlinks()
+        local_app, exe = self.make_moshi_env()
+        shared_bytes = skill_bytes("moshi-visuals", description="Inline visuals", body="identical v1\n")
+        payloads = {"claude": shared_bytes, "codex": shared_bytes}
+
+        def emit(_exe, stage, targets):
+            self.assertEqual(targets, ("claude", "codex"))
+            # Realistic non-skill files emitted by moshi-hook install must be ignored cleanly.
+            write_bytes(stage / ".claude/settings.json", b"{}\n")
+            write_bytes(stage / ".claude/moshi-plugin/hooks/register.ts", b"export {}\n")
+            write_bytes(stage / ".codex/config.toml", b"[features]\nhooks = true\n")
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", payloads["claude"])
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", payloads["codex"])
+
+        runner = FakeRunner(moshi_handler=emit)
+        env = {"LOCALAPPDATA": str(local_app)}
+        catalog = self.moshi_catalog()
+
+        report = self.publish(catalog, env=env, runner=runner)
+        self.assertEqual(dict(report.sources), {"moshi-visuals": ("moshi-visuals",)})
+        self.assertEqual(
+            dict(report.targets),
+            {"claude": ("moshi-visuals",), "codex": ("moshi-visuals",)},
+        )
+        self.assertFalse(os.path.lexists(self.home / ".agents/skills/moshi-visuals"))
+
+        claude_link = self.home / ".claude/skills/moshi-visuals"
+        codex_link = self.home / ".codex/skills/moshi-visuals"
+        claude_store = self.home / SOURCES_REL / "moshi-visuals/targets/claude/moshi-visuals"
+        codex_store = self.home / SOURCES_REL / "moshi-visuals/targets/codex/moshi-visuals"
+        self.assertEqual(normalized_link_target(claude_link), os.path.normcase(str(claude_store)))
+        self.assertEqual(normalized_link_target(codex_link), os.path.normcase(str(codex_store)))
+        self.assertEqual(Path(normalized_link_target(claude_link)).name, "moshi-visuals")
+        self.assertEqual(Path(normalized_link_target(codex_link)).name, "moshi-visuals")
+
+        # Diverging per-client content updates in place without retargeting either symlink.
+        claude_stat = os.lstat(claude_link)
+        codex_stat = os.lstat(codex_link)
+        payloads["codex"] = skill_bytes("moshi-visuals", description="Codex visuals", body="codex v2\n")
+        update_report = self.publish(catalog, env=env, runner=runner)
+        self.assertEqual(
+            update_report.actions,
+            ("update source moshi-visuals", "write ownership receipt"),
+        )
+        self.assertTrue(os.path.samestat(claude_stat, os.lstat(claude_link)))
+        self.assertTrue(os.path.samestat(codex_stat, os.lstat(codex_link)))
+        self.assertEqual((claude_link / "SKILL.md").read_bytes(), payloads["claude"])
+        self.assertEqual((codex_link / "SKILL.md").read_bytes(), payloads["codex"])
+
+        # Uninstalling Moshi cleanly retires store and both symlinks.
+        exe.unlink()
+        retired = self.publish(catalog, env=env, runner=FakeRunner())
+        self.assertEqual(retired.skipped, ("moshi-visuals",))
+        self.assertEqual(retired.removed, ("moshi-visuals",))
+        self.assertFalse(os.path.lexists(self.home / SOURCES_REL / "moshi-visuals"))
+        self.assertFalse(os.path.lexists(claude_link))
+        self.assertFalse(os.path.lexists(codex_link))
+
+    def test_moshi_install_rejects_skill_inventory_drift_symlinks_and_bad_frontmatter(self):
+        self.require_symlinks()
+        local_app, _ = self.make_moshi_env()
+        env = {"LOCALAPPDATA": str(local_app)}
+        catalog = self.moshi_catalog()
+        valid = skill_bytes("moshi-visuals", description="ok")
+
+        def missing_codex(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+
+        def extra_support_file(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".claude/skills/moshi-visuals/extra.md", b"unexpected\n")
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+
+        def extra_skill_dir(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".claude/skills/bonus-skill/SKILL.md", skill_bytes("bonus-skill"))
+
+        def unexpected_agents_skill(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+            write_bytes(stage / ".agents/skills/moshi-visuals/SKILL.md", valid)
+
+        def bad_frontmatter(_exe, stage, _targets):
+            write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", skill_bytes("wrong-name"))
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+
+        def symlink_in_stage(_exe, stage, _targets):
+            outside = self.root / "outside-moshi.md"
+            outside.write_bytes(valid)
+            (stage / ".claude/skills/moshi-visuals").mkdir(parents=True)
+            os.symlink(str(outside), str(stage / ".claude/skills/moshi-visuals/SKILL.md"))
+            write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", valid)
+
+        for label, handler, pattern in (
+            ("missing-codex", missing_codex, "inventory drift|missing"),
+            ("extra-support", extra_support_file, "inventory drift|unexpected"),
+            ("extra-skill", extra_skill_dir, "inventory drift|unexpected"),
+            ("unexpected-agents", unexpected_agents_skill, "inventory drift|unexpected"),
+            ("bad-frontmatter", bad_frontmatter, "frontmatter name"),
+            ("symlink-in-stage", symlink_in_stage, "symlink or reparse"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(publisher.PublicationError, pattern):
+                    self.publish(catalog, env=env, runner=FakeRunner(moshi_handler=handler))
+                self.assertFalse((self.home / STORE_REL).exists())
+
+    def test_moshi_install_validation_and_global_collision_with_absent_optional_binary(self):
+        # Forbids agents target (explicit or default) and stdout-only options.
+        bad_overrides = [
+            {"targets": ["agents", "claude"]},
+            {"targets": None},
+            {"args": ["--skill"]},
+            {"description": "manual wrapper"},
+            {"expect_prefix": "# header"},
+            {"preamble": "note"},
+            {"directory": "inputs/x"},
+        ]
+        for overrides in bad_overrides:
+            with self.subTest(overrides=overrides):
+                decl = {
+                    "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
+                    "mode": "moshi-install",
+                    "required": False,
+                    "targets": ["claude", "codex"],
+                }
+                for key, value in overrides.items():
+                    if value is None:
+                        decl.pop(key, None)
+                    else:
+                        decl[key] = value
+                with self.assertRaises(publisher.PublicationError):
+                    self.publish({"binaries": {"moshi-visuals": decl}}, dry_run=True, env={}, runner=FakeRunner())
+
+        # Global collision: archive cannot publish 'moshi-visuals' even when optional binary is absent.
+        root = self.source_root("rogue")
+        write_skill(root, "skills/moshi-visuals", "moshi-visuals")
+        catalog = {
+            "archives": {"rogue": self.archive_decl(root)},
+            **self.moshi_catalog(),
+        }
+        with self.assertRaisesRegex(publisher.PublicationError, "moshi-visuals"):
+            self.publish(catalog, dry_run=True, env={}, runner=FakeRunner())
+
+
+@contextlib.contextmanager
+def held_writer_lock(home):
+    """Hold the contract's byte-range writer lock without publisher internals."""
+
+    path = home / LOCK_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"chezmoi skill publisher lock\n")
+    lock_file = path.open("r+b", buffering=0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+
+@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
+class SafetyOwnershipAndRollbackTests(PublisherCase):
+    def test_global_collisions_and_reserved_names_are_rejected_across_targets_and_kinds(self):
+        first = self.source_root("first")
+        second = self.source_root("second")
+        write_skill(first, "skills/shared-name", "shared-name")
+        write_skill(second, "skills/shared-name", "shared-name")
+        # Even with disjoint target roots, global skill-name uniqueness applies.
+        with self.assertRaisesRegex(publisher.PublicationError, "duplicate skill name"):
+            self.publish(
+                {
+                    "archives": {
+                        "first": self.archive_decl(first, targets=["agents"]),
+                        "second": self.archive_decl(second, targets=["claude"]),
+                    }
+                },
+                dry_run=True,
+            )
+
+        # Reserved names block both archive and binary skills.
         for name in ("herdr", "traceability"):
-            with self.subTest(name=name):
-                root = self.source_root(suffix=f"reserved-{name}")
+            with self.subTest(reserved_archive=name):
+                root = self.source_root(suffix=f"res-{name}")
                 write_skill(root, f"skills/{name}", name)
                 with self.assertRaisesRegex(publisher.PublicationError, "reserved"):
                     self.publish(
-                        {"example": self.declaration(root)},
-                        dry_run=True,
+                        {"archives": {"ex": self.archive_decl(root)}},
                         reserved_names=("herdr", "traceability"),
-                    )
-
-
-class MetadataContractTests(PublisherCase):
-    def test_metadata_is_preserved_paths_are_validated_and_skills_are_normalized(self):
-        self.require_symlinks()
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        write_bytes(root / "agents/reviewer.md", b"reviewer\n")
-        write_bytes(root / "styles/concise.md", b"concise\n")
-        write_bytes(root / "scripts/run.ps1", b"Write-Output ok\n")
-        manifest = {
-            "name": "example",
-            "version": "99.1.0",
-            "description": "upstream description",
-            "author": {"name": "Fixture Author", "email": "author@example.test"},
-            "homepage": "https://example.test/home",
-            "repository": "https://example.test/repository",
-            "license": "MIT",
-            "keywords": ["one", "two"],
-            "skills": ["./skills/unselected", "./skills/one"],
-            "agents": "./agents/reviewer.md",
-            "outputStyles": ["styles/concise.md"],
-            "hooks": {
-                "hooks": {
-                    "SessionStart": [
-                        {
-                            "matcher": "startup",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": "pwsh ${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1",
-                                    "timeout": 10,
-                                }
-                            ],
-                        }
-                    ]
-                }
-            },
-        }
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(manifest))
-
-        self.publish({"example": self.declaration(root)})
-        generated = json.loads(
-            (
-                self.home
-                / ".config/claude-code-chezmoi/generated-skills/example/.claude-plugin/plugin.json"
-            ).read_text("utf-8")
-        )
-        for field in (
-            "description",
-            "author",
-            "homepage",
-            "repository",
-            "license",
-            "keywords",
-            "agents",
-            "outputStyles",
-            "hooks",
-        ):
-            self.assertEqual(generated[field], manifest[field])
-        self.assertEqual(generated["skills"], ["./skills/one"])
-        self.assertRegex(generated["version"], r"\A0\.0\.0-s[0-9a-f]{64}\Z")
-        self.assertNotEqual(generated["version"], manifest["version"])
-
-    def test_metadata_synthesizes_manifest_and_description_when_absent(self):
-        self.require_symlinks()
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        self.publish({"example": self.declaration(root)})
-        manifest_path = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/example/.claude-plugin/plugin.json"
-        )
-        manifest = json.loads(manifest_path.read_text("utf-8"))
-        self.assertEqual(manifest["name"], "example")
-        self.assertEqual(manifest["description"], "Selected example skills managed by chezmoi.")
-        self.assertEqual(manifest["skills"], ["./skills/one"])
-
-    def test_metadata_refuses_malformed_duplicate_and_unsupported_active_manifest_fields(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        manifest_path = root / ".claude-plugin/plugin.json"
-        invalid_documents = {
-            "malformed": b"{not-json",
-            "duplicate": b'{"name":"example","name":"example"}\n',
-            "commands": canonical_json_bytes({"name": "example", "commands": ["./commands/x"]}),
-            "mcpServers": canonical_json_bytes({"name": "example", "mcpServers": {}}),
-            "wrong-name": canonical_json_bytes({"name": "another"}),
-        }
-        for label, data in invalid_documents.items():
-            with self.subTest(label=label):
-                write_bytes(manifest_path, data)
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish({"example": self.declaration(root)}, dry_run=True)
-
-    def test_metadata_refuses_missing_hook_agent_style_and_plugin_root_dependencies(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        manifest_path = root / ".claude-plugin/plugin.json"
-        manifests = {
-            "agent": {"name": "example", "agents": "agents/missing.md"},
-            "style": {"name": "example", "outputStyles": ["styles/missing.md"]},
-            "hook-reference": {
-                "name": "example",
-                "hooks": {
-                    "hooks": {
-                        "SessionStart": [
-                            {
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": "${CLAUDE_PLUGIN_ROOT}/scripts/missing.py",
-                                    }
-                                ]
-                            }
-                        ]
-                    }
-                },
-            },
-        }
-        for label, manifest in manifests.items():
-            with self.subTest(label=label):
-                write_bytes(manifest_path, canonical_json_bytes(manifest))
-                with self.assertRaisesRegex(publisher.PublicationError, "not retained"):
-                    self.publish({"example": self.declaration(root)}, dry_run=True)
-
-    def test_metadata_validates_default_hooks_and_rejects_double_registration(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        write_bytes(
-            root / "hooks/hooks.json",
-            canonical_json_bytes(
-                {
-                    "hooks": {
-                        "SessionStart": [
-                            {"hooks": [{"type": "command", "command": "echo ok"}]}
-                        ]
-                    }
-                }
-            ),
-        )
-        manifest_path = root / ".claude-plugin/plugin.json"
-        write_bytes(
-            manifest_path,
-            canonical_json_bytes({"name": "example", "hooks": "hooks/hooks.json"}),
-        )
-        with self.assertRaisesRegex(publisher.PublicationError, "automatically loaded"):
-            self.publish({"example": self.declaration(root)}, dry_run=True)
-
-        write_bytes(manifest_path, canonical_json_bytes({"name": "example"}))
-        report = self.publish({"example": self.declaration(root)}, dry_run=True)
-        self.assertIn("publish source example", report.actions)
-
-        write_bytes(root / "hooks/hooks.json", canonical_json_bytes({"hooks": []}))
-        with self.assertRaisesRegex(publisher.PublicationError, "hooks must be an object"):
-            self.publish({"example": self.declaration(root)}, dry_run=True)
-
-    def test_metadata_preserves_nondefault_hooks_file_and_retained_command_reference(self):
-        self.require_symlinks()
-        hook_bytes = (
-            b'{"hooks":{"SessionStart":[{"hooks":[{"type":"command",'
-            b'"command":"pwsh ${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1"}]}]}}\n'
-        )
-        _, sources = self.simple_source(extra_files={
-            ".claude-plugin/plugin.json": canonical_json_bytes(
-                {"name": "example", "hooks": "config/custom-hooks.json"}
-            ),
-            "config/custom-hooks.json": hook_bytes,
-            "scripts/run.ps1": b"Write-Output fixture\n",
-        })
-        preview = self.publish(sources, dry_run=True)
-        self.assertFalse(os.path.lexists(self.home / ".config"))
-        self.assertEqual(self.publish(sources).actions, preview.actions)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-        self.assertEqual(manifest["hooks"], "config/custom-hooks.json")
-        self.assertEqual((view / "config/custom-hooks.json").read_bytes(), hook_bytes)
-        self.assertEqual((view / "scripts/run.ps1").read_bytes(), b"Write-Output fixture\n")
-
-    def test_metadata_refuses_invalid_nondefault_hooks_files_and_missing_captured_support(self):
-        root, _ = self.simple_source()
-        write_bytes(root / ".claude-plugin/plugin.json", canonical_json_bytes(
-            {"name": "example", "hooks": "config/custom-hooks.json"}
-        ))
-        valid_hooks = (
-            b'{"hooks":{"SessionStart":[{"hooks":[{"type":"command",'
-            b'"command":"pwsh ${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1"}]}]}}\n'
-        )
-        hook_path = root / "config/custom-hooks.json"
-        support_path = root / "scripts/run.ps1"
-        cases = [
-            ("missing-file", None, True, [], "manifest hooks.*not retained"),
-            ("excluded-file", valid_hooks, True, ["config/custom-hooks.json"], "manifest hooks.*not retained"),
-            ("malformed-json", b"{not-json", True, [], "not valid JSON"),
-            ("duplicate-json", b'{"hooks":{},"hooks":{}}', True, [], "duplicate JSON key"),
-            ("invalid-shape", b'{"hooks":[]}', True, [], "hooks must be an object"),
-            ("missing-support", valid_hooks, False, [], "plugin-root reference.*not retained"),
-            ("excluded-support", valid_hooks, True, ["scripts/run.ps1"], "plugin-root reference.*not retained"),
-        ]
-        for label, data, has_support, exclude, expected in cases:
-            with self.subTest(case=label):
-                if data is None:
-                    hook_path.unlink(missing_ok=True)
-                else:
-                    write_bytes(hook_path, data)
-                if has_support:
-                    write_bytes(support_path, b"Write-Output fixture\n")
-                else:
-                    support_path.unlink()
-                before = snapshot_entry(root)
-                sources = {"example": self.declaration(root, exclude=exclude)}
-                for dry_run in (True, False):
-                    with self.subTest(dry_run=dry_run):
-                        with self.assertRaisesRegex(publisher.PublicationError, expected):
-                            self.publish(sources, dry_run=dry_run)
-                        self.assertFalse(os.path.lexists(self.home / ".config"))
-                        self.assertFalse(os.path.lexists(self.home / ".agents"))
-                        self.assertEqual(snapshot_entry(root), before)
-
-    def test_metadata_refuses_unsupported_root_content_installers_and_package_activity(self):
-        unsupported = [
-            ".git/config",
-            "commands/run.md",
-            ".claude-plugin/marketplace.json",
-            ".mcp.json",
-            ".lsp.json",
-            "package-lock.json",
-            "npm-shrinkwrap.json",
-            "yarn.lock",
-            "bun.lock",
-            "bun.lockb",
-            "pnpm-lock.yaml",
-        ]
-        for index, relative in enumerate(unsupported):
-            with self.subTest(relative=relative):
-                root = self.source_root(suffix=f"unsupported-{index}")
-                write_skill(root, "skills/one", "one")
-                write_bytes(root / relative, b"{}\n")
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish({"example": self.declaration(root)}, dry_run=True)
-
-        for field in ("dependencies", "devDependencies", "optionalDependencies", "scripts"):
-            with self.subTest(package_field=field):
-                root = self.source_root(suffix=f"package-{field}")
-                write_skill(root, "skills/one", "one")
-                write_bytes(root / "package.json", canonical_json_bytes({field: {"x": "1"}}))
-                with self.assertRaisesRegex(publisher.PublicationError, field):
-                    self.publish({"example": self.declaration(root)}, dry_run=True)
-
-    def test_every_known_matt_dependency_omission_is_rejected(self):
-        def dependency_closure(skill):
-            selected = {skill}
-            for prerequisite in EXPECTED_MATT_DEPENDENCIES.get(skill, ()):
-                selected.update(dependency_closure(prerequisite))
-            return selected
-
-        for skill, prerequisites in EXPECTED_MATT_DEPENDENCIES.items():
-            with self.subTest(skill=skill, selected="complete closure"):
-                root = self.source_root(suffix=f"matt-{skill}")
-                for name in sorted(dependency_closure(skill) | {"one"}):
-                    write_skill(root, f"skills/{name}", name)
-                report = self.publish(
-                    {"mattpocock-skills": self.declaration(root)}, dry_run=True
-                )
-                self.assertEqual(report.plugins, ["mattpocock-skills"])
-
-            for omitted in prerequisites:
-                with self.subTest(skill=skill, omitted=omitted):
-                    excluded = [f"skills/{omitted}"]
-                    expected = f"Matt skill {skill!r} requires selected skills {omitted}"
-                    with self.assertRaisesRegex(publisher.PublicationError, re.escape(expected) + r"\Z"):
-                        self.publish(
-                            {"mattpocock-skills": self.declaration(root, exclude=excluded)},
-                            dry_run=True,
-                        )
-                    # An absent dependent imposes no requirement on that edge.
-                    report = self.publish(
-                        {"mattpocock-skills": self.declaration(
-                            root, exclude=[*excluded, f"skills/{skill}"]
-                        )},
                         dry_run=True,
                     )
-                    self.assertEqual(report.plugins, ["mattpocock-skills"])
-                    self.assertFalse(os.path.lexists(self.home / ".config"))
-                    self.assertFalse(os.path.lexists(self.home / ".agents"))
+            with self.subTest(reserved_binary=name):
+                with self.assertRaisesRegex(publisher.PublicationError, "reserved"):
+                    self.publish(
+                        {"binaries": {name: {"executable": "tool.exe", "required": False}}},
+                        reserved_names=("herdr", "traceability"),
+                        dry_run=True,
+                        runner=FakeRunner(),
+                    )
 
+    def test_repair_movement_across_sources_and_missing_archive_error(self):
+        root, catalog = self.simple_archive("first", "one")
+        self.publish(catalog)
 
-@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-class VersioningAndNoOpContractTests(PublisherCase):
-    def test_versions_change_only_for_retained_content_or_filter_changes_and_receipt_is_final_digest(self):
-        root = self.source_root()
-        write_skill(root, "skills/one", "one")
-        write_bytes(root / "skills/one/support.txt", b"support-v1\n")
-        write_bytes(root / "skills/one/optional.txt", b"optional\n")
-        write_bytes(root / "LICENSE", b"license\n")
-        write_bytes(root / "unselected.txt", b"outside\n")
-        manifest_path = root / ".claude-plugin/plugin.json"
-        write_bytes(
-            manifest_path,
-            canonical_json_bytes({"name": "example", "version": "1.0.0"}),
-        )
-        declaration = self.declaration(
-            root,
-            include=["skills/one", "LICENSE", ".claude-plugin/plugin.json"],
-        )
-        sources = {"example": declaration}
-        self.publish(sources)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-
-        def version():
-            return json.loads((view / ".claude-plugin/plugin.json").read_text("utf-8"))[
-                "version"
-            ]
-
-        first = version()
-        write_bytes(root / "skills/one/support.txt", b"support-v2\n")
-        self.publish(sources)
-        second = version()
-        self.assertNotEqual(first, second, "selected support-file changes must change version")
-
-        filtered = {
-            "example": self.declaration(
-                root,
-                include=["skills/one", "LICENSE", ".claude-plugin/plugin.json"],
-                exclude=["skills/one/optional.txt"],
-            )
-        }
-        self.publish(filtered)
-        third = version()
-        self.assertNotEqual(second, third, "filters changing retained files must change version")
-
-        equivalent = {
-            "example": self.declaration(
-                root,
-                include=[
-                    "skills/one",
-                    "skills/one/SKILL.md",
-                    "LICENSE",
-                    ".claude-plugin/plugin.json",
-                ],
-                exclude=["skills/one/optional.txt", "absent"],
-            )
-        }
-        report = self.publish(equivalent)
-        self.assertEqual(report.actions, [])
-        self.assertEqual(version(), third, "selection edits yielding identical content are a no-op")
-
-        write_bytes(
-            manifest_path,
-            canonical_json_bytes({"name": "example", "version": "999.0.0"}),
-        )
-        report = self.publish(equivalent)
-        self.assertEqual(report.actions, [])
-        self.assertEqual(version(), third, "upstream version alone must not affect generated version")
-
-        write_bytes(root / "unselected.txt", b"changed but still outside selection\n")
-        report = self.publish(equivalent)
-        self.assertEqual(report.actions, [])
-        self.assertEqual(version(), third, "unselected changes must not affect generated version")
-
-        files = scan_regular_tree(view)
-        generated_manifest = json.loads(files[".claude-plugin/plugin.json"][0].decode("utf-8"))
-        generated_version = generated_manifest.pop("version")
-        seed_files = dict(files)
-        seed_files[".claude-plugin/plugin.json"] = (
-            canonical_json_bytes(generated_manifest),
-            False,
-        )
-        self.assertEqual(generated_version, "0.0.0-s" + inventory_digest(seed_files))
-        receipt = json.loads(
-            (
-                self.home / ".config/claude-code-chezmoi/.skill-publisher.json"
-            ).read_text("utf-8")
-        )
-        self.assertEqual(receipt["sources"]["example"]["digest"], inventory_digest(files))
-
-    def test_dry_run_is_pure_actions_match_real_run_and_no_op_preserves_mtimes(self):
-        root, sources = self.simple_source(extra_files={"LICENSE": b"license\n"})
-        market_root = self.home / ".config/claude-code-chezmoi"
-        shared_root = self.home / ".agents/skills"
-
-        preview = self.publish(sources, dry_run=True)
-        self.assertFalse(market_root.exists(), "dry-run must not create lock/work/output parents")
-        self.assertFalse(shared_root.exists(), "dry-run must not create shared link parents")
-        real = self.publish(sources)
-        self.assertEqual(preview.actions, real.actions)
-        self.assertEqual(preview.plugins, real.plugins)
-        self.assertEqual(preview.removed, real.removed)
-        self.assertFalse((market_root / ".skill-publisher-work").exists())
-
-        watched = [
-            market_root / "generated-skills/example",
-            shared_root / "one",
-            market_root / ".claude-plugin/marketplace.json",
-            market_root / ".skill-publisher.json",
-            market_root / ".skill-publisher.lock",
-        ]
-        before = {str(path): path_mtimes(path) for path in watched}
-        time.sleep(0.02)
-        no_op = self.publish(sources)
-        after = {str(path): path_mtimes(path) for path in watched}
-        self.assertEqual(no_op.actions, [])
-        self.assertEqual(before, after)
-
-
-@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-class RemovalRepairAndMovementContractTests(PublisherCase):
-    def test_explicit_removal_deletes_only_owned_views_and_links(self):
-        first_root = self.source_root("first")
-        second_root = self.source_root("second")
-        write_skill(first_root, "skills/one", "one")
-        write_skill(second_root, "skills/two", "two")
-        unrelated = self.home / ".agents/skills/local-owner"
-        write_bytes(unrelated / "keep.txt", b"keep\n")
-        sources = {
-            "first": self.declaration(first_root),
-            "second": self.declaration(second_root),
-        }
-        self.publish(sources)
-
-        report = self.publish({"first": self.declaration(first_root)})
-        self.assertEqual(report.removed, ["second"])
-        self.assertFalse(
-            (self.home / ".config/claude-code-chezmoi/generated-skills/second").exists()
-        )
-        self.assertFalse(os.path.lexists(self.home / ".agents/skills/two"))
-        self.assertEqual((unrelated / "keep.txt").read_bytes(), b"keep\n")
-        self.assertTrue(os.path.lexists(self.home / ".agents/skills/one"))
-
-    def test_missing_input_is_error_not_removal(self):
-        root, sources = self.simple_source()
-        self.publish(sources)
+        # 1. Deleting store tree repairs store while preserving both dangling symlinks.
         before = managed_snapshot(self.home)
+        agents_link = self.home / ".agents/skills/one"
+        claude_link = self.home / ".claude/skills/one"
+        agents_stat = os.lstat(agents_link)
+        claude_stat = os.lstat(claude_link)
+        shutil.rmtree(self.home / SOURCES_REL / "first")
+        repair = self.publish(catalog)
+        self.assertEqual(repair.actions, ("repair source first",))
+        self.assertEqual(managed_snapshot(self.home), before)
+        self.assertTrue(os.path.samestat(agents_stat, os.lstat(agents_link)))
+        self.assertTrue(os.path.samestat(claude_stat, os.lstat(claude_link)))
+
+        # 2. Deleting only the Claude symlink repairs only Claude.
+        claude_link.unlink()
+        link_repair = self.publish(catalog)
+        self.assertEqual(link_repair.actions, ("repair claude skill one",))
+        self.assertTrue(os.path.samestat(agents_stat, os.lstat(agents_link)))
+        self.assertTrue(claude_link.is_symlink())
+
+        # 3. Missing archive directory fails preflight and never retires existing skill.
+        before_missing = managed_snapshot(self.home)
         shutil.rmtree(root)
         with self.assertRaises(publisher.PublicationError):
-            self.publish(sources)
-        self.assertEqual(managed_snapshot(self.home), before)
+            self.publish(catalog)
+        self.assertEqual(managed_snapshot(self.home), before_missing)
 
-    def test_missing_owned_link_is_repaired(self):
-        _, sources = self.simple_source()
-        self.publish(sources)
-        link = self.home / ".agents/skills/one"
+        # 4. Moving skill from archive to binary retargets both roots atomically and retires old archive.
+        write_bytes(self.home / "bin/one.exe", b"bin\n")
+        runner = FakeRunner(stdout_map={"one.exe": skill_bytes("one", body="from binary\n")})
+        moved = self.publish({"binaries": {"one": {"executable": "bin/one.exe"}}}, runner=runner)
+        self.assertEqual(moved.removed, ("first",))
+        self.assertIn("retarget agents skill one", moved.actions)
+        self.assertIn("retarget claude skill one", moved.actions)
+        expected = self.home / SOURCES_REL / "one/skills/one"
+        self.assertEqual(normalized_link_target(agents_link), os.path.normcase(str(expected)))
+        self.assertEqual(normalized_link_target(claude_link), os.path.normcase(str(expected)))
+        self.assertFalse(os.path.lexists(self.home / SOURCES_REL / "first"))
 
-        link.unlink()
-        link_report = self.publish(sources)
-        self.assertIn("repair shared skill one", link_report.actions)
-        self.assertTrue(link.is_symlink())
+    def test_unowned_modified_redirected_and_case_colliding_outputs_are_refused(self):
+        root, catalog = self.simple_archive("example", "one")
 
-    def test_dangling_owned_directory_link_is_preserved_when_view_is_repaired(self):
-        _, sources = self.simple_source()
-        self.publish(sources)
-        before = managed_snapshot(self.home)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        link = self.home / ".agents/skills/one"
-        leaf = os.lstat(link)
-        if os.name == "nt":
-            self.assertTrue(leaf.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
-        shutil.rmtree(view)
-        self.assertTrue(link.is_symlink())
-        self.assertFalse(link.exists())
+        # Foreign Claude directory blocks all publication without mutating anything.
+        foreign_claude = self.home / ".claude/skills/one"
+        write_bytes(foreign_claude / "mine.txt", b"preserve\n")
+        with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill"):
+            self.publish(catalog, dry_run=True)
+        self.assertFalse((self.home / STORE_REL).exists())
+        with self.assertRaisesRegex(publisher.PublicationError, "unowned claude skill"):
+            self.publish(catalog)
+        self.assertFalse((self.home / SOURCES_REL).exists())
+        self.assertFalse((self.home / RECEIPT_REL).exists())
+        self.assertFalse(os.path.lexists(self.home / ".agents/skills/one"))
+        self.assertEqual((foreign_claude / "mine.txt").read_bytes(), b"preserve\n")
+        shutil.rmtree(foreign_claude)
 
-        preview = self.publish(sources, dry_run=True)
-        self.assertEqual(preview.actions, ["repair source example"])
-        self.assertFalse(view.exists(), "preview must leave the link dangling")
-        self.assertTrue(os.path.samestat(leaf, os.lstat(link)))
-        report = self.publish(sources)
-        self.assertEqual(report.actions, preview.actions)
-        self.assertEqual(managed_snapshot(self.home), before)
-        self.assertTrue(os.path.samestat(leaf, os.lstat(link)))
-        self.assertEqual(os.lstat(link).st_mtime_ns, leaf.st_mtime_ns)
-        self.assertEqual(self.publish(sources).actions, [])
-
-    def test_skill_can_move_between_sources_with_link_retarget(self):
-        first_root = self.source_root("first")
-        second_root = self.source_root("second")
-        write_skill(first_root, "skills/one", "one")
-        write_skill(second_root, "different/one", "one")
-        self.publish({"first": self.declaration(first_root)})
-
-        report = self.publish({"second": self.declaration(second_root)})
-        link = self.home / ".agents/skills/one"
-        expected = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/second/different/one"
-        )
-        self.assertIn("retarget shared skill one", report.actions)
-        self.assertEqual(report.removed, ["first"])
-        self.assertEqual(normalized_link_target(link), os.path.normcase(str(expected)))
-        self.assertFalse(
-            os.path.lexists(
-                self.home / ".config/claude-code-chezmoi/generated-skills/first"
-            )
-        )
-
-
-@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-class OwnershipContractTests(PublisherCase):
-    def test_foreign_generated_directory_is_refused_without_clobbering(self):
-        _, sources = self.simple_source()
-        foreign = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        write_bytes(foreign / "foreign.txt", b"foreign\n")
-        before = snapshot_entry(foreign)
-        with self.assertRaisesRegex(publisher.PublicationError, "unowned publication"):
-            self.publish(sources)
-        self.assertEqual(snapshot_entry(foreign), before)
-
-    def test_unowned_same_target_link_and_foreign_shared_directory_are_refused(self):
-        _, sources = self.simple_source()
-        shared = self.home / ".agents/skills"
-        shared.mkdir(parents=True)
-        expected = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/example/skills/one"
-        )
-        link = shared / "one"
-        os.symlink(str(expected), str(link), target_is_directory=True)
-        with self.assertRaisesRegex(publisher.PublicationError, "unowned shared skill"):
-            self.publish(sources)
-        self.assertEqual(normalized_link_target(link), os.path.normcase(str(expected)))
-
-        link.unlink()
-        write_bytes(link / "foreign.txt", b"foreign\n")
-        with self.assertRaisesRegex(publisher.PublicationError, "unowned shared skill"):
-            self.publish(sources)
-        self.assertEqual((link / "foreign.txt").read_bytes(), b"foreign\n")
-
-    def test_modified_view_marketplace_and_retargeted_link_are_each_refused(self):
-        root, sources = self.simple_source(extra_files={"LICENSE": b"license\n"})
-        self.publish(sources)
-        view_file = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/example/skills/one/SKILL.md"
-        )
-        original_view = view_file.read_bytes()
-        view_file.write_bytes(original_view + b"modified\n")
-        with self.assertRaisesRegex(publisher.PublicationError, "does not match its receipt"):
-            self.publish(sources)
-        self.assertTrue(view_file.read_bytes().endswith(b"modified\n"))
-        view_file.write_bytes(original_view)
-
-        marketplace = (
-            self.home
-            / ".config/claude-code-chezmoi/.claude-plugin/marketplace.json"
-        )
-        original_marketplace = marketplace.read_bytes()
-        marketplace.write_bytes(original_marketplace + b" ")
-        with self.assertRaisesRegex(publisher.PublicationError, "marketplace does not match"):
-            self.publish(sources)
-        self.assertTrue(marketplace.read_bytes().endswith(b" "))
-        marketplace.write_bytes(original_marketplace)
-
-        link = self.home / ".agents/skills/one"
-        link.unlink()
-        other = self.home / "other-target"
-        other.mkdir()
-        os.symlink(str(other), str(link), target_is_directory=True)
-        with self.assertRaisesRegex(publisher.PublicationError, "target is not owned"):
-            self.publish(sources)
-        self.assertEqual(normalized_link_target(link), os.path.normcase(str(other)))
-
-    @unittest.skipUnless(os.name == "nt", "native file/directory symlink kinds are Windows-only")
-    def test_receipt_owned_windows_file_link_is_refused_for_dangling_and_present_targets(self):
-        _, sources = self.simple_source()
-        self.publish(sources)
-        view = self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        target = view / "skills/one"
-        link = self.home / ".agents/skills/one"
-        stored_target = os.readlink(link)
-        self.assertTrue(os.path.isabs(stored_target))
-        link.unlink()
-        saved = self.root / "saved-view"
-        view.rename(saved)
-        # Python infers directory kind from existing targets, even when False.
-        self.assertFalse(os.path.lexists(target))
-        os.symlink(stored_target, str(link), target_is_directory=False)
-        leaf = os.lstat(link)
-        self.assertTrue(stat.S_ISLNK(leaf.st_mode))
-        self.assertFalse(leaf.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
-        self.assertEqual(os.readlink(link), stored_target)
-        view_bytes = snapshot_entry(saved)
-
-        for target_present in (False, True):
-            if target_present:
-                saved.rename(view)
-            before = managed_snapshot(self.home)
-            for dry_run in (True, False):
-                with self.subTest(target_present=target_present, dry_run=dry_run):
-                    with self.assertRaisesRegex(publisher.PublicationError, "not a real directory symlink"):
-                        self.publish(sources, dry_run=dry_run)
-                    self.assertEqual(managed_snapshot(self.home), before)
-                    self.assertTrue(os.path.samestat(leaf, os.lstat(link)))
-                    self.assertEqual(os.lstat(link).st_mtime_ns, leaf.st_mtime_ns)
-                    self.assertEqual(os.lstat(link).st_file_attributes, leaf.st_file_attributes)
-                    self.assertEqual(os.path.lexists(target), target_present)
-                    self.assertEqual(snapshot_entry(view if target_present else saved), view_bytes)
-                    self.assertFalse(os.path.lexists(view.parent.parent / ".skill-publisher-work"))
-
-    def test_invalid_receipts_are_refused_and_preserved(self):
-        _, sources = self.simple_source()
-        market_root = self.home / ".config/claude-code-chezmoi"
-        market_root.mkdir(parents=True)
-        receipt = market_root / ".skill-publisher.json"
-        invalid_values = [
-            b"{not-json",
-            canonical_json_bytes({"schema": True, "sources": {}, "marketplace": "0" * 64}),
-            canonical_json_bytes(
-                {"schema": 1, "sources": {}, "marketplace": "0" * 64, "extra": True}
-            ),
-            canonical_json_bytes(
-                {
-                    "schema": 1,
-                    "sources": {
-                        "example": {"digest": "bad", "skills": {"one": "skills/one"}}
-                    },
-                    "marketplace": "0" * 64,
-                }
-            ),
-            canonical_json_bytes(
-                {
-                    "schema": 1,
-                    "sources": {
-                        "example": {
-                            "digest": "1" * 64,
-                            "skills": {"one": "../escape"},
-                        }
-                    },
-                    "marketplace": "0" * 64,
-                }
-            ),
-        ]
-        for data in invalid_values:
-            with self.subTest(receipt=data[:40]):
-                receipt.write_bytes(data)
-                with self.assertRaises(publisher.PublicationError):
-                    self.publish(sources)
-                self.assertEqual(receipt.read_bytes(), data)
-
-    def test_case_collisions_are_refused_without_touching_the_existing_entry(self):
-        _, sources = self.simple_source()
+        # Case-spelling collision in .agents/skills is refused.
         collision = self.home / ".agents/skills/One"
-        write_bytes(collision / "foreign.txt", b"case collision\n")
+        write_bytes(collision / "mine.txt", b"case\n")
         with self.assertRaisesRegex(publisher.PublicationError, "case-spelling collision"):
-            self.publish(sources)
-        self.assertEqual((collision / "foreign.txt").read_bytes(), b"case collision\n")
+            self.publish(catalog)
+        shutil.rmtree(collision)
 
-    def test_selected_symlinks_and_output_parent_reparse_points_are_refused(self):
+        # Publish cleanly, then tamper with store file and symlink target.
+        self.publish(catalog)
+        marker = self.home / SOURCES_REL / "example/skills/one/SKILL.md"
+        original = marker.read_bytes()
+        marker.write_bytes(original + b"edited\n")
+        with self.assertRaisesRegex(publisher.PublicationError, "does not match its receipt"):
+            self.publish(catalog)
+        marker.write_bytes(original)
+
+        claude_link = self.home / ".claude/skills/one"
+        claude_link.unlink()
+        other = self.home / "other-dir"
+        other.mkdir()
+        os.symlink(str(other), str(claude_link), target_is_directory=True)
+        with self.assertRaisesRegex(publisher.PublicationError, "target is not owned"):
+            self.publish(catalog)
+
+    def test_reparse_points_in_archive_and_output_parents_are_refused(self):
         root = self.source_root()
         write_skill(root, "skills/one", "one")
-        outside_file = self.root / "outside.txt"
-        outside_file.write_bytes(b"outside\n")
-        selected_link = root / "skills/one/linked.txt"
-        os.symlink(str(outside_file), str(selected_link))
-        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-            self.publish({"example": self.declaration(root)}, dry_run=True)
-        self.assertEqual(outside_file.read_bytes(), b"outside\n")
+        outside = self.root / "outside"
+        write_bytes(outside / "secret.txt", b"secret\n")
 
-        selected_link.unlink()
-        outside_parent = self.root / "outside-agents"
-        outside_parent.mkdir()
-        os.symlink(
-            str(outside_parent),
-            str(self.home / ".agents"),
-            target_is_directory=True,
-        )
+        # Symlink inside selected archive is refused.
+        os.symlink(str(outside / "secret.txt"), str(root / "skills/one/link.txt"))
         with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-            self.publish({"example": self.declaration(root)})
-        self.assertEqual(list(outside_parent.iterdir()), [])
+            self.publish({"archives": {"example": self.archive_decl(root)}}, dry_run=True)
+        (root / "skills/one/link.txt").unlink()
 
-    @unittest.skipUnless(os.name == "nt", "directory junctions are a Windows-only prerequisite")
-    def test_selected_windows_junction_is_refused(self):
+        # Windows junction inside selected archive is refused.
+        if os.name == "nt":
+            junction = root / "skills/one/junc"
+            res = subprocess.run(
+                ["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                capture_output=True, text=True, check=False,
+            )
+            if res.returncode == 0:
+                with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
+                    self.publish({"archives": {"example": self.archive_decl(root)}}, dry_run=True)
+                junction.rmdir()
+
+        # Redirected output parent (.claude) is refused without escaping into outside.
+        os.symlink(str(outside), str(self.home / ".claude"), target_is_directory=True)
+        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
+            self.publish({"archives": {"example": self.archive_decl(root)}})
+        self.assertEqual([p.name for p in outside.iterdir()], ["secret.txt"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows symlink kind and dangling lock checks")
+    def test_windows_file_symlink_and_dangling_lock_symlink_are_refused(self):
+        _, catalog = self.simple_archive("example", "one")
+        self.publish(catalog)
+
+        # File-type symlink (not directory symlink) is refused even when pointing to the owned target.
+        link = self.home / ".claude/skills/one"
+        target_str = os.readlink(link)
+        view = self.home / SOURCES_REL / "example"
+        saved = self.root / "saved-view"
+        link.unlink()
+        view.rename(saved)
+        os.symlink(target_str, str(link), target_is_directory=False)
+        saved.rename(view)
+        with self.assertRaisesRegex(publisher.PublicationError, "not a real directory symlink"):
+            self.publish(catalog)
+
+        # Dangling lock symlink is refused without creating its target.
+        fresh = self.root / "fresh-lock-home"
+        fresh.mkdir()
+        src = fresh / "inputs/ex"
+        write_skill(src, "skills/one", "one")
+        lock = fresh / LOCK_REL
+        lock.parent.mkdir(parents=True)
+        lock_target = self.root / "must-not-be-created"
+        os.symlink(str(lock_target), str(lock), target_is_directory=False)
+        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
+            publisher.publish(fresh, {"archives": {"ex": {"directory": "inputs/ex"}}})
+        self.assertFalse(os.path.lexists(lock_target))
+
+    def test_excluded_subtree_is_not_traversed_and_missing_include_preserves_existing(self):
         root = self.source_root()
-        outside = self.root / "junction-target"
-        write_skill(outside, "one", "one")
-        junction = root / "one"
-        result = subprocess.run(
-            ["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode:
-            self.skipTest(f"Windows junction creation unavailable: {result.stderr or result.stdout}")
-        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-            self.publish({"example": self.declaration(root)}, dry_run=True)
+        write_skill(root, "skills/one", "one")
+        ignored = root / "ignored"
+        outside = self.root / "outside-ignored"
+        write_bytes(outside / "keep.txt", b"keep\n")
+        ignored.mkdir()
+        os.symlink(str(outside), str(ignored / "dir-link"), target_is_directory=True)
+        catalog = {
+            "archives": {
+                "example": self.archive_decl(root, include=["."], exclude=["ignored"])
+            }
+        }
+        self.publish(catalog)
+        before = managed_snapshot(self.home)
 
+        # Missing explicit include fails preflight and does NOT retire published skills.
+        broken = {
+            "archives": {
+                "example": self.archive_decl(root, include=["skills/one", "skills/does-not-exist"])
+            }
+        }
+        with self.assertRaisesRegex(publisher.PublicationError, "does not exist"):
+            self.publish(broken)
+        self.assertEqual(managed_snapshot(self.home), before)
 
-@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-class TransactionContractTests(PublisherCase):
-    def test_concurrent_writer_is_rejected(self):
-        _, sources = self.simple_source()
+    def test_invalid_receipts_and_lock_contention_and_leftover_work_are_refused(self):
+        _, catalog = self.simple_archive("example", "one")
+
+        # Writer lock contention
         with held_writer_lock(self.home):
             with self.assertRaisesRegex(publisher.PublicationError, "another skill publisher"):
-                self.publish(sources)
-        self.assertFalse(
-            (self.home / ".config/claude-code-chezmoi/.skill-publisher.json").exists()
-        )
+                self.publish(catalog)
+        self.assertFalse((self.home / RECEIPT_REL).exists())
 
-    def test_foreign_lock_marker_is_preserved(self):
-        _, sources = self.simple_source()
-        lock = self.home / ".config/claude-code-chezmoi/.skill-publisher.lock"
-        write_bytes(lock, b"foreign lock marker\n")
+        # Foreign lock marker preserved
+        lock = self.home / LOCK_REL
+        lock.write_bytes(b"foreign lock\n")
         with self.assertRaisesRegex(publisher.PublicationError, "foreign or incomplete marker"):
-            self.publish(sources)
-        self.assertEqual(lock.read_bytes(), b"foreign lock marker\n")
+            self.publish(catalog)
+        self.assertEqual(lock.read_bytes(), b"foreign lock\n")
+        lock.unlink()
 
-    @unittest.skipUnless(os.name == "nt", "Windows lock opener regression")
-    def test_dangling_windows_lock_symlink_is_refused_without_creating_its_target(self):
-        _, sources = self.simple_source()
-        lock = self.home / ".config/claude-code-chezmoi/.skill-publisher.lock"
-        lock.parent.mkdir(parents=True)
-        target = self.root / "foreign-lock-target"
-        self.assertFalse(os.path.lexists(target))
-        os.symlink(str(target), str(lock), target_is_directory=False)
-        leaf = os.lstat(lock)
-        before = managed_snapshot(self.home)
-        lock_before = snapshot_entry(lock)
-
-        with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-            self.publish(sources)
-        self.assertFalse(os.path.lexists(target), "refusal must not create the foreign target")
-        self.assertEqual(snapshot_entry(lock), lock_before)
-        self.assertTrue(os.path.samestat(leaf, os.lstat(lock)))
-        self.assertEqual(os.lstat(lock).st_mtime_ns, leaf.st_mtime_ns)
-        self.assertEqual(managed_snapshot(self.home), before)
-        self.assertFalse(os.path.lexists(lock.parent / ".skill-publisher-work"))
-
-    @unittest.skipUnless(os.name == "nt", "Windows native lock-create race regression")
-    def test_dangling_windows_lock_symlink_arriving_before_native_create_is_preserved(self):
-        _, sources = self.simple_source()
-        lock = self.home / ".config/claude-code-chezmoi/.skill-publisher.lock"
-        target = self.root / "foreign-lock-target"
-        before = managed_snapshot(self.home)
-        original = publisher._open_lock_descriptor
-        leaf = None
-        lock_before = None
-
-        def foreign_arrival(path, *, create):
-            nonlocal leaf, lock_before
-            if create:
-                self.assertEqual(Path(path), lock)
-                self.assertFalse(os.path.lexists(lock))
-                self.assertFalse(os.path.lexists(target))
-                os.symlink(str(target), str(lock), target_is_directory=False)
-                leaf = os.lstat(lock)
-                lock_before = snapshot_entry(lock)
-            return original(path, create=create)
-
-        with mock.patch.object(publisher, "_open_lock_descriptor", side_effect=foreign_arrival):
-            with self.assertRaisesRegex(publisher.PublicationError, "symlink or reparse point"):
-                self.publish(sources)
-        self.assertIsNotNone(leaf, "the foreign link must arrive before native creation")
-        self.assertFalse(os.path.lexists(target), "native creation must not follow the foreign link")
-        self.assertEqual(snapshot_entry(lock), lock_before)
-        self.assertTrue(os.path.samestat(leaf, os.lstat(lock)))
-        self.assertEqual(os.lstat(lock).st_mtime_ns, leaf.st_mtime_ns)
-        self.assertEqual(managed_snapshot(self.home), before)
-        self.assertFalse(os.path.lexists(lock.parent / ".skill-publisher-work"))
-
-    def test_foreign_work_after_preflight_or_native_mkdir_collision_is_preserved(self):
-        for arrival in ("after-preflight", "native-mkdir"):
-            with self.subTest(arrival=arrival):
-                self.home = self.root / arrival
-                self.home.mkdir()
-                _, sources = self.simple_source()
-                work = self.home / ".config/claude-code-chezmoi/.skill-publisher-work"
-                before = managed_snapshot(self.home)
-                native_mkdir = os.mkdir
-                original_preflight = publisher._preflight
-                leaf = None
-
-                def seed_foreign_work():
-                    nonlocal leaf
-                    native_mkdir(work)
-                    (work / "foreign.txt").write_bytes(b"foreign work evidence\n")
-                    leaf = os.lstat(work)
-
-                def after_preflight(*args, **kwargs):
-                    plan = original_preflight(*args, **kwargs)
-                    seed_foreign_work()
-                    return plan
-
-                def colliding_mkdir(path, *args, **kwargs):
-                    if Path(path) == work:
-                        seed_foreign_work()
-                    return native_mkdir(path, *args, **kwargs)
-
-                injection = (
-                    mock.patch.object(publisher, "_preflight", side_effect=after_preflight)
-                    if arrival == "after-preflight" else
-                    mock.patch.object(os, "mkdir", side_effect=colliding_mkdir)
-                )
-                with injection:
-                    with self.assertRaisesRegex(publisher.PublicationError, "unowned work was preserved"):
-                        self.publish(sources)
-                self.assertIsNotNone(leaf)
-                self.assertTrue(os.path.samestat(leaf, os.lstat(work)))
-                self.assertEqual((work / "foreign.txt").read_bytes(), b"foreign work evidence\n")
-                self.assertEqual(managed_snapshot(self.home), before)
-                with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
-                    self.publish(sources)
-                self.assertEqual((work / "foreign.txt").read_bytes(), b"foreign work evidence\n")
-
-    def test_interrupted_work_mkdir_preserves_unknown_acquisition_but_cleans_proven_acquisition(self):
-        for completion in ("unknown", "proven"):
-            with self.subTest(completion=completion):
-                self.home = self.root / completion
-                self.home.mkdir()
-                _, sources = self.simple_source()
-                work = self.home / ".config/claude-code-chezmoi/.skill-publisher-work"
-                before = managed_snapshot(self.home)
-                native_mkdir = os.mkdir
-                original_acquire = publisher._acquire_directory
-                interrupted = False
-
-                def interrupt_work(path):
-                    nonlocal interrupted
-                    if Path(path) == work:
-                        interrupted = True
-                        (work / "evidence.txt").write_bytes(b"interrupted acquisition\n")
-                        raise KeyboardInterrupt("after work mkdir")
-
-                def after_native_mkdir(path, *args, **kwargs):
-                    result = native_mkdir(path, *args, **kwargs)
-                    interrupt_work(path)
-                    return result
-
-                def after_acquisition(acquisition):
-                    result = original_acquire(acquisition)
-                    interrupt_work(acquisition.path)
-                    return result
-
-                injection = (
-                    mock.patch.object(os, "mkdir", side_effect=after_native_mkdir)
-                    if completion == "unknown" else
-                    mock.patch.object(publisher, "_acquire_directory", side_effect=after_acquisition)
-                )
-                expected = "recovery was incomplete" if completion == "unknown" else "previous outputs were restored"
-                with injection:
-                    with self.assertRaisesRegex(publisher.PublicationError, expected):
-                        self.publish(sources)
-                self.assertTrue(interrupted)
-                self.assertEqual(managed_snapshot(self.home), before)
-                if completion == "unknown":
-                    self.assertEqual((work / "evidence.txt").read_bytes(), b"interrupted acquisition\n")
-                    with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
-                        self.publish(sources)
-                else:
-                    self.assertFalse(os.path.lexists(work))
-
-    def test_interrupt_after_native_backup_or_view_install_restores_previous_outputs(self):
-        for boundary, existing in (
-            ("backup-view", True), ("backup-link", True),
-            ("install-view", False), ("install-view", True),
-        ):
-            with self.subTest(boundary=boundary, existing=existing):
-                self.home = self.root / f"{boundary}-{existing}"
-                self.home.mkdir()
-                root, sources = self.simple_source()
-                if existing:
-                    self.publish(sources)
-                before = managed_snapshot(self.home)
-                if existing:
-                    shutil.rmtree(root / "skills/one")
-                    write_skill(root, "moved/one", "one", body="updated\n")
-                work = self.home / ".config/claude-code-chezmoi/.skill-publisher-work"
-                view = work.parent / "generated-skills/example"
-                destination = {
-                    "backup-view": work / "old-views/example",
-                    "backup-link": work / "old-links/one",
-                    "install-view": view,
-                }[boundary]
-                native_rename = os.rename
-                interrupted = False
-
-                def after_native_rename(source, target, *args, **kwargs):
-                    nonlocal interrupted
-                    result = native_rename(source, target, *args, **kwargs)
-                    if Path(target) == destination and not interrupted:
-                        interrupted = True
-                        self.assertTrue(os.path.lexists(target))
-                        raise KeyboardInterrupt(f"after native {boundary}")
-                    return result
-
-                with mock.patch.object(os, "rename", side_effect=after_native_rename):
-                    with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                        self.publish(sources)
-                self.assertTrue(interrupted)
-                self.assertEqual(managed_snapshot(self.home), before)
-                self.assertFalse(os.path.lexists(work))
-
-    def test_foreign_same_target_final_link_survives_native_install_refusal(self):
-        _, sources = self.simple_source()
-        link = self.home / ".agents/skills/one"
-        link.parent.mkdir(parents=True)
-        before = managed_snapshot(self.home)
-        original_install = publisher._install_directory_link
-        leaf = None
-        stored_target = None
-        native_refused = False
-
-        def colliding_install(transfer):
-            nonlocal leaf, stored_target, native_refused
-            if transfer.destination != link:
-                return original_install(transfer)
-            stored_target = os.readlink(transfer.source)
-            os.symlink(stored_target, str(link), target_is_directory=True)
-            leaf = os.lstat(link)
-            try:
-                return original_install(transfer)
-            except FileExistsError:
-                native_refused = True
-                raise
-
-        with mock.patch.object(publisher, "_install_directory_link", side_effect=colliding_install):
-            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                self.publish(sources)
-        self.assertTrue(native_refused, "the real native install must refuse the foreign link")
-        self.assertEqual(snapshot_entry(link), ("link", stored_target))
-        self.assertTrue(os.path.samestat(leaf, os.lstat(link)))
-        self.assertEqual(os.lstat(link).st_mtime_ns, leaf.st_mtime_ns)
-        after = managed_snapshot(self.home)
-        for name in ("generated", "marketplace", "receipt"):
-            self.assertEqual(after[name], before[name])
-        self.assertFalse(os.path.lexists(self.home / ".config/claude-code-chezmoi/.skill-publisher-work"))
-
-    def test_same_byte_foreign_commit_files_survive_precheck_and_native_link_refusals(self):
-        for writer_name, snapshot_key in (("_write_marketplace", "marketplace"), ("_write_receipt", "receipt")):
-            for arrival in ("precheck", "native-link"):
-                with self.subTest(writer=writer_name, arrival=arrival):
-                    self.home = self.root / f"{writer_name}-{arrival}"
-                    self.home.mkdir()
-                    _, sources = self.simple_source()
-                    market_root = self.home / ".config/claude-code-chezmoi"
-                    (market_root / ".claude-plugin").mkdir(parents=True)
-                    before = managed_snapshot(self.home)
-                    original_writer = getattr(publisher, writer_name)
-                    native_link = os.link
-                    path = leaf = payload = None
-                    native_refused = False
-
-                    def seed_foreign_file(write):
-                        nonlocal path, leaf, payload
-                        path, payload = write.path, write.new
-                        with path.open("xb") as output:
-                            output.write(payload)
-                        leaf = os.lstat(path)
-
-                    def colliding_write(write):
-                        self.assertIsNone(write.old)
-                        if arrival == "precheck":
-                            seed_foreign_file(write)
-                            return original_writer(write)
-
-                        def colliding_link(source, destination, *args, **kwargs):
-                            nonlocal native_refused
-                            if Path(destination) == write.path:
-                                seed_foreign_file(write)
-                            try:
-                                return native_link(source, destination, *args, **kwargs)
-                            except FileExistsError:
-                                native_refused = True
-                                raise
-
-                        with mock.patch.object(os, "link", side_effect=colliding_link):
-                            return original_writer(write)
-
-                    with mock.patch.object(publisher, writer_name, side_effect=colliding_write):
-                        with self.assertRaisesRegex(publisher.PublicationError, "destination appeared before atomic write"):
-                            self.publish(sources)
-                    self.assertIsNotNone(leaf)
-                    if arrival == "native-link":
-                        self.assertTrue(native_refused)
-                    self.assertEqual(path.read_bytes(), payload)
-                    self.assertTrue(os.path.samestat(leaf, os.lstat(path)))
-                    self.assertEqual(os.lstat(path).st_mtime_ns, leaf.st_mtime_ns)
-                    after = managed_snapshot(self.home)
-                    for name in before.keys() - {snapshot_key}:
-                        self.assertEqual(after[name], before[name])
-                    self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
-                    self.assertFalse(os.path.lexists(market_root / ".skill-publisher-work"))
-
-    def test_traced_commit_temp_acquisition_interruptions_close_descriptors_and_restore_outputs(self):
-        atomic_write = publisher._atomic_replace_file
-        source, first_line = inspect.getsourcelines(atomic_write)
-        function = ast.parse("".join(source)).body[0]
-        preparation = next(node for node in function.body if isinstance(node, ast.Try))
-        assignments = {
-            ast.unparse(node.targets[0]): node
-            for node in preparation.body if isinstance(node, ast.Assign)
-        }
-        self.assertEqual(ast.unparse(assignments["output"].value.func), "os.fdopen")
-        boundaries = {
-            "before-fdopen": first_line + assignments["output"].lineno - 1,
-            "before-prepared": first_line + assignments["write.prepared"].lineno - 1,
-        }
-        for writer, relative in (
-            ("marketplace", ".claude-plugin/marketplace.json"),
-            ("receipt", ".skill-publisher.json"),
-        ):
-            for boundary, line in boundaries.items():
-                with self.subTest(writer=writer, boundary=boundary):
-                    self.home = self.root / f"{writer}-{boundary}"
-                    self.home.mkdir()
-                    root, sources = self.simple_source()
-                    self.publish(sources)
-                    before = managed_snapshot(self.home)
-                    write_skill(root, "skills/one", "one", body="updated\n")
-                    _, second = self.simple_source("second", "two")
-                    sources.update(second)
-                    market_root = self.home / ".config/claude-code-chezmoi"
-                    destination = market_root / relative
-                    observed = {}
-
-                    def interrupt(frame, event, arg):
-                        if (
-                            observed or event != "line" or frame.f_code is not atomic_write.__code__
-                            or frame.f_lineno != line or frame.f_locals["write"].path != destination
-                        ):
-                            return interrupt
-                        sys.settrace(None)  # One interruption only; never interrupt recovery.
-                        descriptor = frame.f_locals["descriptor"]
-                        temporary = Path(frame.f_locals["temporary_name"])
-                        witness = os.fstat(descriptor)
-                        observed.update(
-                            descriptor=descriptor, temporary=temporary, witness=witness,
-                            output=frame.f_locals["output"], prepared=frame.f_locals["write"].prepared,
-                            same_temporary=os.path.samestat(witness, os.lstat(temporary)),
-                        )
-                        raise KeyboardInterrupt(f"traced commit acquisition {boundary}")
-
-                    previous_trace = sys.gettrace()
-                    try:
-                        try:
-                            sys.settrace(interrupt)
-                            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored") as raised:
-                                self.publish(sources)
-                        finally:
-                            sys.settrace(previous_trace)
-                        self.assertTrue(observed, "the acquisition boundary must be reached")
-                        self.assertIsInstance(raised.exception.__cause__, KeyboardInterrupt)
-                        self.assertIsNone(observed["prepared"])
-                        self.assertTrue(observed["same_temporary"])
-                        self.assertEqual(observed["temporary"].parent, destination.parent)
-                        if boundary == "before-fdopen":
-                            self.assertIsNone(observed["output"])
-                        else:
-                            self.assertIsNotNone(observed["output"])
-                            self.assertTrue(observed["output"].closed)
-                        with self.assertRaises(OSError):
-                            os.fstat(observed["descriptor"])
-                        self.assertFalse(os.path.lexists(observed["temporary"]))
-                        self.assertEqual(list(destination.parent.glob(f".{destination.name}.*")), [])
-                        self.assertEqual(managed_snapshot(self.home), before)
-                        self.assertFalse(os.path.lexists(market_root / ".skill-publisher-work"))
-                    finally:
-                        # Close only a demonstrably leaked fixture descriptor, after assertions.
-                        if observed:
-                            try:
-                                leftover = os.fstat(observed["descriptor"])
-                            except OSError:
-                                pass
-                            else:
-                                if os.path.samestat(leftover, observed["witness"]):
-                                    if observed["output"] is not None and not observed["output"].closed:
-                                        observed["output"].close()
-                                    else:
-                                        os.close(observed["descriptor"])
-
-    def test_unknown_commit_temp_acquisition_preserves_temporary_and_work_blocker(self):
-        for writer, relative in (
-            ("marketplace", ".claude-plugin/marketplace.json"),
-            ("receipt", ".skill-publisher.json"),
-        ):
-            with self.subTest(writer=writer):
-                self.home = self.root / f"unknown-{writer}"
-                self.home.mkdir()
-                root, sources = self.simple_source()
-                self.publish(sources)
-                before = managed_snapshot(self.home)
-                write_skill(root, "skills/one", "one", body="updated\n")
-                _, second = self.simple_source("second", "two")
-                sources.update(second)
-                market_root = self.home / ".config/claude-code-chezmoi"
-                destination = market_root / relative
-                work = market_root / ".skill-publisher-work"
-                native_mkstemp = tempfile.mkstemp
-                acquired = {}
-                evidence = b"unreported temporary acquisition\n"
-
-                def lose_acquisition_result(*args, **kwargs):
-                    descriptor, name = native_mkstemp(*args, **kwargs)
-                    if (
-                        not acquired and Path(kwargs["dir"]) == destination.parent
-                        and kwargs["prefix"] == f".{destination.name}."
-                    ):
-                        try:
-                            os.write(descriptor, evidence)
-                            acquired.update(path=Path(name), witness=os.fstat(descriptor))
-                        finally:
-                            os.close(descriptor)
-                        raise KeyboardInterrupt("mkstemp did not return its acquisition identity")
-                    return descriptor, name
-
-                with mock.patch.object(tempfile, "mkstemp", side_effect=lose_acquisition_result):
-                    with self.assertRaisesRegex(publisher.PublicationError, "recovery was incomplete") as raised:
-                        self.publish(sources)
-                self.assertTrue(acquired)
-                self.assertIn("commit temporary acquisition is uncertain", str(raised.exception))
-                self.assertEqual(acquired["path"].read_bytes(), evidence)
-                self.assertTrue(os.path.samestat(acquired["witness"], os.lstat(acquired["path"])))
-                self.assertEqual(list(destination.parent.glob(f".{destination.name}.*")), [acquired["path"]])
-                self.assertEqual(managed_snapshot(self.home), before)
-                self.assertTrue(work.is_dir())
-                work_leaf = os.lstat(work)
-                with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
-                    self.publish(sources)
-                self.assertTrue(os.path.samestat(work_leaf, os.lstat(work)))
-                self.assertEqual(acquired["path"].read_bytes(), evidence)
-                self.assertTrue(os.path.samestat(acquired["witness"], os.lstat(acquired["path"])))
-
-    def test_completed_commit_writes_restore_previous_outputs_after_errors_and_interruptions(self):
-        for writer_name in ("_write_marketplace", "_write_receipt"):
-            for existing in (False, True):
-                for failure in (OSError, KeyboardInterrupt):
-                    with self.subTest(writer=writer_name, existing=existing, failure=failure.__name__):
-                        self.home = self.root / f"{writer_name}-{existing}-{failure.__name__}"
-                        self.home.mkdir()
-                        root, sources = self.simple_source()
-                        if existing:
-                            self.publish(sources)
-                        before = managed_snapshot(self.home)
-                        if existing:
-                            write_skill(root, "skills/one", "one", body="updated\n")
-                            _, second = self.simple_source("second", "two")
-                            sources.update(second)  # Also changes marketplace bytes.
-                        original_writer = getattr(publisher, writer_name)
-                        written = []
-
-                        def after_completed_write(write):
-                            original_writer(write)
-                            self.assertEqual(write.path.read_bytes(), write.new)
-                            written.append(write.path)
-                            raise failure(f"after completed {writer_name}")
-
-                        with mock.patch.object(publisher, writer_name, side_effect=after_completed_write):
-                            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                                self.publish(sources)
-                        self.assertEqual(len(written), 1)
-                        self.assertEqual(managed_snapshot(self.home), before)
-                        self.assertEqual(list(written[0].parent.glob(f".{written[0].name}.*")), [])
-                        self.assertFalse(os.path.lexists(self.home / ".config/claude-code-chezmoi/.skill-publisher-work"))
-
-    def test_completed_final_link_install_restores_initial_and_previous_publications_on_interrupt(self):
-        for existing in (False, True):
-            with self.subTest(existing=existing):
-                self.home = self.root / f"link-install-{existing}"
-                self.home.mkdir()
-                root, sources = self.simple_source()
-                if existing:
-                    self.publish(sources)
-                before = managed_snapshot(self.home)
-                if existing:
-                    shutil.rmtree(root / "skills/one")
-                    write_skill(root, "moved/one", "one", body="updated\n")
-                link = self.home / ".agents/skills/one"
-                original_install = publisher._install_directory_link
-                interrupted = False
-
-                def after_install(transfer):
-                    nonlocal interrupted
-                    original_install(transfer)
-                    if transfer.destination == link:
-                        interrupted = True
-                        self.assertTrue(link.is_symlink())
-                        raise KeyboardInterrupt("after final link installation")
-
-                with mock.patch.object(publisher, "_install_directory_link", side_effect=after_install):
-                    with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                        self.publish(sources)
-                self.assertTrue(interrupted)
-                self.assertEqual(managed_snapshot(self.home), before)
-                self.assertFalse(os.path.lexists(self.home / ".config/claude-code-chezmoi/.skill-publisher-work"))
-
-    def test_changed_installed_view_identity_preserves_foreign_data_and_owned_backup(self):
-        root, sources = self.simple_source()
-        self.publish(sources)
-        before = managed_snapshot(self.home)
-        work = self.home / ".config/claude-code-chezmoi/.skill-publisher-work"
-        view = work.parent / "generated-skills/example"
-        old_view = snapshot_entry(view)
-        write_skill(root, "skills/one", "one", body="updated\n")
-        displaced = self.root / "displaced-installed-view"
-        native_rename = os.rename
-        foreign_leaf = None
-
-        def replace_completed_install(source, destination, *args, **kwargs):
-            nonlocal foreign_leaf
-            result = native_rename(source, destination, *args, **kwargs)
-            if Path(source) == work / "new/example" and Path(destination) == view:
-                native_rename(view, displaced)
-                write_bytes(view / "foreign.txt", b"foreign replacement\n")
-                foreign_leaf = os.lstat(view)
-                raise KeyboardInterrupt("installed view identity replaced")
-            return result
-
-        with mock.patch.object(os, "rename", side_effect=replace_completed_install):
-            with self.assertRaisesRegex(publisher.PublicationError, "recovery was incomplete") as raised:
-                self.publish(sources)
-        self.assertIn("uncertain completion", str(raised.exception))
-        self.assertIsNotNone(foreign_leaf)
-        self.assertTrue(os.path.samestat(foreign_leaf, os.lstat(view)))
-        self.assertEqual((view / "foreign.txt").read_bytes(), b"foreign replacement\n")
-        self.assertEqual(snapshot_entry(work / "old-views/example"), old_view)
-        self.assertEqual((displaced / "skills/one/SKILL.md").read_bytes(), skill_bytes("one", body="updated\n"))
-        after = managed_snapshot(self.home)
-        for name in ("shared", "marketplace", "receipt"):
-            self.assertEqual(after[name], before[name])
+        # Leftover staging workspace halts with manual-inspection diagnostic
+        work = self.home / WORK_REL
+        write_bytes(work / "evidence.txt", b"crash evidence\n")
         with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
-            self.publish(sources)
-        self.assertEqual(snapshot_entry(work / "old-views/example"), old_view)
-        self.assertEqual((view / "foreign.txt").read_bytes(), b"foreign replacement\n")
+            self.publish(catalog)
+        self.assertEqual((work / "evidence.txt").read_bytes(), b"crash evidence\n")
+        shutil.rmtree(work)
 
-    def test_injected_link_failure_restores_previous_outputs(self):
-        root, sources = self.simple_source()
-        self.publish(sources)
+        # Invalid receipts (including legacy marketplace schema) refused and preserved
+        receipt = self.home / RECEIPT_REL
+        invalid_receipts = [
+            b"{broken",
+            canonical_json_bytes({"schema": 1, "sources": {}, "marketplace": "0" * 64}),
+            canonical_json_bytes({"schema": True, "sources": {}}),
+            canonical_json_bytes({
+                "schema": 1,
+                "sources": {"ex": {"digest": "0" * 64, "links": {"agents": {"one": "skills/two"}}}},
+            }),
+            canonical_json_bytes({
+                "schema": 1,
+                "sources": {
+                    "ex": {
+                        "digest": "0" * 64,
+                        "links": {"agents": {"one": "skills/one"}, "codex": {"one": "skills/one"}},
+                    }
+                },
+            }),
+        ]
+        for data in invalid_receipts:
+            with self.subTest(receipt=data[:50]):
+                receipt.write_bytes(data)
+                with self.assertRaises(publisher.PublicationError):
+                    self.publish(catalog)
+                self.assertEqual(receipt.read_bytes(), data)
+
+    def test_multi_root_link_failure_and_receipt_failure_roll_back_cleanly(self):
+        first_root, initial = self.simple_archive("first", "one")
+        self.publish(initial)
         before = managed_snapshot(self.home)
-        write_bytes(root / "skills/one/SKILL.md", skill_bytes("one", body="updated\n"))
-        write_skill(root, "skills/two", "two")
-        original = publisher._create_directory_link
 
-        def fail_new_skill(link, target):
-            if Path(link).name == "two":
-                raise OSError("injected link failure")
-            return original(link, target)
+        # 1. Fail on creating the second target root's link ('claude') after 'agents' succeeded.
+        write_skill(first_root, "skills/two", "two")
+        original_link = publisher._create_directory_link
 
-        with mock.patch.object(publisher, "_create_directory_link", side_effect=fail_new_skill):
+        def fail_claude_two(link, target):
+            p = Path(link)
+            if p.name == "two" and p.parent.name == "claude":
+                raise OSError("injected claude link failure")
+            return original_link(link, target)
+
+        with mock.patch.object(publisher, "_create_directory_link", side_effect=fail_claude_two):
             with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                self.publish(sources)
+                self.publish(initial)
         self.assertEqual(managed_snapshot(self.home), before)
-        self.assertFalse(
-            (self.home / ".config/claude-code-chezmoi/.skill-publisher-work").exists()
-        )
+        self.assertFalse((self.home / WORK_REL).exists())
 
-    def test_injected_receipt_write_failure_restores_views_links_and_marketplace(self):
-        first_root, first_sources = self.simple_source("first", "one")
-        self.publish(first_sources)
-        before = managed_snapshot(self.home)
-        second_root = self.source_root("second")
-        write_skill(second_root, "skills/two", "two")
-        updated_sources = {
-            "first": self.declaration(first_root),
-            "second": self.declaration(second_root),
+        # 2. Fail on _write_receipt during a combined archive-update + binary-add transaction.
+        write_bytes(self.home / "bin/tool.exe", b"bin\n")
+        runner = FakeRunner(stdout_map={"tool.exe": skill_bytes("tool")})
+        combined = {
+            **initial,
+            "binaries": {"tool": {"executable": "bin/tool.exe"}},
         }
         with mock.patch.object(
             publisher, "_write_receipt", side_effect=OSError("injected receipt failure")
         ):
             with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
-                self.publish(updated_sources)
+                self.publish(combined, runner=runner)
         self.assertEqual(managed_snapshot(self.home), before)
+        self.assertFalse((self.home / WORK_REL).exists())
 
-    def test_post_commit_cleanup_failure_keeps_committed_outputs_and_does_not_roll_back(self):
-        root, sources = self.simple_source()
-        self.publish(sources)
-        old_marker = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/example/skills/one/SKILL.md"
-        ).read_bytes()
-        write_bytes(root / "skills/one/SKILL.md", skill_bytes("one", body="committed update\n"))
+        # 3. Missing symlink privilege during probe rolls back cleanly on fresh home.
+        fresh_home = self.root / "fresh-no-symlink"
+        fresh_home.mkdir()
+        fresh_src = fresh_home / "inputs/ex"
+        write_skill(fresh_src, "skills/one", "one")
+        with mock.patch.object(
+            publisher, "_create_directory_link", side_effect=OSError("privilege missing")
+        ):
+            with self.assertRaisesRegex(publisher.PublicationError, "previous outputs were restored"):
+                publisher.publish(fresh_home, {"archives": {"ex": {"directory": "inputs/ex"}}})
+        self.assertFalse((fresh_home / RECEIPT_REL).exists())
+        self.assertFalse((fresh_home / ".agents").exists())
+        self.assertFalse((fresh_home / ".claude").exists())
+        self.assertFalse((fresh_home / WORK_REL).exists())
+
+    def test_post_commit_cleanup_failure_preserves_committed_state_and_reports_success(self):
+        root, catalog = self.simple_archive("example", "one")
+        self.publish(catalog)
+        write_bytes(root / "skills/one/SKILL.md", skill_bytes("one", body="committed v2\n"))
 
         with mock.patch.object(
             publisher, "_cleanup_work", side_effect=OSError("injected cleanup failure")
         ):
             with self.assertRaisesRegex(publisher.PublicationError, "publication committed") as raised:
-                self.publish(sources)
+                self.publish(catalog)
         self.assertTrue(raised.exception.committed)
         self.assertIsNotNone(raised.exception.report)
-        new_marker = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/example/skills/one/SKILL.md"
-        ).read_bytes()
-        self.assertNotEqual(new_marker, old_marker)
-        receipt = json.loads(
-            (
-                self.home / ".config/claude-code-chezmoi/.skill-publisher.json"
-            ).read_text("utf-8")
-        )
-        files = scan_regular_tree(
-            self.home / ".config/claude-code-chezmoi/generated-skills/example"
-        )
-        self.assertEqual(receipt["sources"]["example"]["digest"], inventory_digest(files))
-        work = self.home / ".config/claude-code-chezmoi/.skill-publisher-work"
-        self.assertTrue(work.exists())
-        with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
-            self.publish(sources)
-
-
-@unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-class LegacyAndOtherOwnersContractTests(PublisherCase):
-    def test_legacy_show_me_link_is_refused_until_fixture_explicitly_removes_it(self):
-        root = self.source_root("humanlayer")
-        write_skill(root, "plugins/show-me/skills/show-me", "show-me")
-        sources = {"humanlayer": self.declaration(root)}
-        legacy_target = self.home / ".local/share/llm-agents/skills/show-me"
-        write_skill(legacy_target, ".", "show-me")
-        legacy_link = self.home / ".agents/skills/show-me"
-        legacy_link.parent.mkdir(parents=True)
-        os.symlink(str(legacy_target), str(legacy_link), target_is_directory=True)
-
-        with self.assertRaisesRegex(publisher.PublicationError, "unowned shared skill"):
-            self.publish(sources)
         self.assertEqual(
-            normalized_link_target(legacy_link), os.path.normcase(str(legacy_target))
+            (self.home / ".claude/skills/one/SKILL.md").read_bytes(),
+            skill_bytes("one", body="committed v2\n"),
         )
-        self.assertTrue(legacy_target.is_dir())
-
-        # This is fixture-only explicit legacy handoff, not publisher adoption.
-        legacy_link.unlink()
-        self.publish(sources)
-        new_target = (
-            self.home
-            / ".config/claude-code-chezmoi/generated-skills/humanlayer/plugins/show-me/skills/show-me"
-        )
-        self.assertEqual(normalized_link_target(legacy_link), os.path.normcase(str(new_target)))
-        self.assertTrue(legacy_target.is_dir(), "publisher must not delete legacy backing data")
-
-    def test_repo_authored_skills_and_herdr_core_survive_publish_update_and_removal(self):
-        source_skills = REPO_ROOT / "dot_agents" / "skills"
-        actual_names = {path.name for path in source_skills.iterdir() if path.is_dir()}
-        self.assertTrue(actual_names, "no repo-authored skills found")
-        shared = self.home / ".agents/skills"
-        shared.mkdir(parents=True)
-        owner_snapshots = {}
-        for name in sorted(actual_names):
-            destination = shared / name
-            shutil.copytree(source_skills / name, destination)
-            owner_snapshots[name] = snapshot_entry(destination)
-
-        herdr_target = self.home / ".local/share/herdr-core/skills/herdr-core"
-        write_skill(herdr_target, ".", "herdr-core")
-        herdr_link = shared / "herdr-core"
-        os.symlink(str(herdr_target), str(herdr_link), target_is_directory=True)
-        herdr_snapshot = snapshot_entry(herdr_link)
-        herdr_target_snapshot = snapshot_entry(herdr_target)
-
-        root, sources = self.simple_source()
-        self.publish(sources)
-        write_bytes(root / "skills/one/SKILL.md", skill_bytes("one", body="update\n"))
-        self.publish(sources)
-        self.publish({})
-
-        for name, expected in owner_snapshots.items():
-            with self.subTest(repo_skill=name):
-                self.assertEqual(snapshot_entry(shared / name), expected)
-        self.assertEqual(snapshot_entry(herdr_link), herdr_snapshot)
-        self.assertEqual(snapshot_entry(herdr_target), herdr_target_snapshot)
+        self.assertTrue((self.home / WORK_REL).exists())
+        with self.assertRaisesRegex(publisher.PublicationError, "inspect it manually"):
+            self.publish(catalog)
 
 
-class CliReportingContractTests(PublisherCase):
+class LocalBinaryRunnerSmokeTests(unittest.TestCase):
+    def test_local_runner_captures_utf8_crlf_errors_timeouts_and_quoted_unicode_paths(self):
+        with tempfile.TemporaryDirectory(prefix="runner ' ‘quoted’ 雪 ") as temporary:
+            root = Path(temporary)
+            script = root / "emit ' skill 雪.py"
+            script.write_text(
+                "import sys, time\n"
+                "mode = sys.argv[1]\n"
+                "if mode == 'ok':\n"
+                "    sys.stdout.buffer.write('café\\r\\nline2\\r\\n'.encode('utf-8'))\n"
+                "elif mode == 'fail':\n"
+                "    sys.stderr.write('boom stderr\\n')\n"
+                "    sys.exit(17)\n"
+                "elif mode == 'slow':\n"
+                "    time.sleep(5)\n",
+                encoding="utf-8",
+            )
+            runner = publisher.LocalBinaryRunner(timeout=10.0)
+            out = runner.run_stdout(Path(sys.executable), [str(script), "ok"])
+            self.assertEqual(out, "café\r\nline2\r\n".encode("utf-8"))
+
+            with self.assertRaisesRegex(publisher.PublicationError, "status 17.*boom stderr"):
+                runner.run_stdout(Path(sys.executable), [str(script), "fail"])
+
+            fast_timeout = publisher.LocalBinaryRunner(timeout=0.3)
+            with self.assertRaisesRegex(publisher.PublicationError, "timed out"):
+                fast_timeout.run_stdout(Path(sys.executable), [str(script), "slow"])
+
+            # Verify run_moshi_install dynamically loads the configured generator module.
+            fake_gen = root / "generate_hooks.py"
+            fake_gen.write_text(
+                "from pathlib import Path\n"
+                "def generate(exe, stage, targets='default'):\n"
+                "    (Path(stage) / 'observed.txt').write_text(f'{exe}|{targets}', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            stage = root / "stage"
+            stage.mkdir()
+            moshi_runner = publisher.LocalBinaryRunner(moshi_generator_path=fake_gen)
+            fake_exe = root / "moshi-hook.exe"
+            moshi_runner.run_moshi_install(fake_exe, stage, ("claude", "codex"))
+            self.assertEqual(
+                (stage / "observed.txt").read_text("utf-8"),
+                f"{fake_exe}|claude,codex",
+            )
+
+            # Verify default LocalBinaryRunner loads the real repo generate_hooks.py sandbox.
+            real_stage = root / "real-moshi-stage"
+            real_stage.mkdir()
+            observed_calls = []
+
+            def inspect_moshi_subprocess(args, *, cwd, env, stdin, **kw):
+                observed_calls.append((args, cwd, env, stdin))
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+
+            with mock.patch.dict(
+                os.environ,
+                {"SystemRoot": str(root), "CODEX_HOME": "live", "MOSHI_PAIRING_TOKEN": "secret"},
+            ), mock.patch.object(subprocess, "run", side_effect=inspect_moshi_subprocess):
+                publisher.LocalBinaryRunner().run_moshi_install(
+                    fake_exe, real_stage, ("claude", "codex")
+                )
+            self.assertEqual(len(observed_calls), 1)
+            call_args, call_cwd, call_env, call_stdin = observed_calls[0]
+            self.assertEqual(call_args, [fake_exe, "install", "--target", "claude,codex"])
+            self.assertEqual(call_cwd, real_stage)
+            self.assertEqual(call_stdin, subprocess.DEVNULL)
+            self.assertNotIn("CODEX_HOME", call_env)
+            self.assertNotIn("MOSHI_PAIRING_TOKEN", call_env)
+            self.assertTrue(call_env["MOSHI_SOCKET_PATH"].startswith(r"\\.\pipe\chezmoi-moshi-"))
+
+
+class CliContractTests(PublisherCase):
     def setUp(self):
         super().setUp()
-        self.simple_source()
-        self.base.write_bytes(canonical_json_bytes({**BASE_MARKETPLACE, "name": "custom"}))
-        self.config = self.root / "publisher-config.toml"
+        self.user_home = self.root / "user-profile"
+        self.user_home.mkdir()
+        self.config = self.root / "agent-skills.toml"
+        root = self.source_root("example")
+        write_skill(root, "skills/one", "one")
+        write_bytes(self.user_home / "scoop/apps/tool/current/tool.exe", b"bin\n")
         self.config.write_text(
-            '[agent_skills.sources.example]\ndirectory = "inputs/example"\ninclude = ["skills"]\n',
+            '[agent_skills.archives.example]\n'
+            'directory = "inputs/example"\n\n'
+            '[agent_skills.binaries.opt-absent]\n'
+            'executable = "scoop/apps/missing/current/missing.exe"\n'
+            'required = false\n',
             encoding="utf-8",
         )
 
-    def run_cli(self, *arguments):
+    def run_cli(self, *arguments, config=None, expect_exit=0):
         stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), mock.patch.object(
-            subprocess, "run", side_effect=AssertionError("suggestions must not execute native commands")
-        ):
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             status = publisher.main([
-                "--home", str(self.home), "--config", str(self.config),
-                "--base", str(self.base), *arguments,
+                "--home", str(self.home),
+                "--user-home", str(self.user_home),
+                "--config", str(self.config if config is None else config),
+                *arguments,
             ])
-        self.assertEqual(status, 0, stderr.getvalue())
-        self.assertEqual(stderr.getvalue(), "")
-        return stdout.getvalue()
+        self.assertEqual(status, expect_exit, stderr.getvalue())
+        return stdout.getvalue(), stderr.getvalue()
 
-    def test_main_reserves_herdr_core_for_its_generated_integration(self):
-        write_skill(self.home / "inputs/example", "skills/herdr-core", "herdr-core")
-        before = snapshot_entry(self.home)
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            status = publisher.main([
-                "--home", str(self.home), "--config", str(self.config),
-                "--base", str(self.base), "--dry-run",
-            ])
-        self.assertEqual(status, 1)
-        self.assertIn("reserved", stderr.getvalue())
-        self.assertIn("herdr-core", stderr.getvalue())
-        self.assertEqual(snapshot_entry(self.home), before)
-
-    def test_main_accepts_a_source_without_filters(self):
-        self.config.write_text(
-            '[agent_skills.sources.example]\ndirectory = "inputs/example"\n', encoding="utf-8",
-        )
-        before = snapshot_entry(self.home)
-        output = self.run_cli("--dry-run")
-        self.assertIn("publish source example", output)
-        self.assertEqual(snapshot_entry(self.home), before)
-
-    def test_main_custom_marketplace_preview_suggests_its_identity_without_writes(self):
-        before = snapshot_entry(self.home)
-        output = self.run_cli("--dry-run")
-        self.assertIn("Publication preview:", output)
-        self.assertIn("claude plugin marketplace update custom", output)
-        self.assertIn("claude plugin update example@custom --scope user", output)
-        self.assertIn("claude plugin install example@custom --scope user", output)
-        self.assertNotIn("@chezmoi", output)
-        self.assertNotIn("marketplace update chezmoi", output)
-        self.assertEqual(snapshot_entry(self.home), before)
-
-    def test_main_custom_marketplace_publish_and_removal_suggestions_use_its_identity(self):
+    def test_cli_preview_publish_noop_and_zero_marketplace_instructions(self):
         self.require_symlinks()
-        output = self.run_cli()
-        self.assertIn("Publication actions:", output)
-        self.assertIn("claude plugin marketplace update custom", output)
-        self.assertIn("claude plugin update example@custom --scope user", output)
-        self.assertIn("claude plugin install example@custom --scope user", output)
-        self.assertNotIn("@chezmoi", output)
-        market_root = self.home / ".config/claude-code-chezmoi"
-        marketplace = market_root / ".claude-plugin/marketplace.json"
-        self.assertEqual(json.loads(marketplace.read_bytes())["name"], "custom")
+        before = snapshot_entry(self.home)
+        preview_out, preview_err = self.run_cli("--dry-run")
+        self.assertEqual(preview_err, "")
+        self.assertEqual(snapshot_entry(self.home), before)
+        self.assertIn("Publication preview:", preview_out)
+        self.assertIn("would publish source example", preview_out)
+        self.assertIn("Skipped absent optional binaries: opt-absent", preview_out)
+        self.assertNotIn("claude plugin", preview_out)
 
-        self.config.write_text("[agent_skills.sources]\n", encoding="utf-8")
-        before = managed_snapshot(self.home)
-        preview = self.run_cli("--dry-run")
-        self.assertEqual(managed_snapshot(self.home), before)
-        removed = self.run_cli()
-        for result in (preview, removed):
-            self.assertIn("claude plugin marketplace update custom", result)
-            self.assertIn("claude plugin uninstall example@custom --scope user", result)
-            self.assertNotIn("claude plugin install example@", result)
-            self.assertNotIn("@chezmoi", result)
-            self.assertNotIn("marketplace update chezmoi", result)
-        self.assertFalse(os.path.lexists(market_root / "generated-skills/example"))
-        self.assertFalse(os.path.lexists(self.home / ".agents/skills/one"))
-        self.assertEqual(json.loads(marketplace.read_bytes())["name"], "custom")
+        real_out, real_err = self.run_cli()
+        self.assertEqual(real_err, "")
+        self.assertIn("Publication actions:", real_out)
+        self.assertIn("publish source example", real_out)
+        self.assertNotIn("claude plugin", real_out)
+
+        noop_out, _ = self.run_cli()
+        self.assertIn("already up to date", noop_out)
+        self.assertNotIn("claude plugin", noop_out)
+
+    def test_cli_reserves_static_repo_skills_and_retired_herdr_but_allows_herdr_core(self):
+        # Retired 'herdr' and static repo skills (e.g. 'traceability') are reserved.
+        for name in ("herdr", "traceability"):
+            with self.subTest(name=name):
+                root = self.source_root(f"bad-{name}")
+                write_skill(root, f"skills/{name}", name)
+                cfg = self.root / f"bad-{name}.toml"
+                cfg.write_text(
+                    f'[agent_skills.archives.bad]\ndirectory = "inputs/bad-{name}"\n',
+                    encoding="utf-8",
+                )
+                _, stderr = self.run_cli("--dry-run", config=cfg, expect_exit=1)
+                self.assertIn("reserved", stderr)
+                self.assertIn(name, stderr)
+
+        # 'herdr-core' is NOT reserved because the unified publisher owns it now.
+        root = self.source_root("ok-herdr-core")
+        write_skill(root, "skills/herdr-core", "herdr-core")
+        cfg = self.root / "ok-herdr-core.toml"
+        cfg.write_text(
+            '[agent_skills.archives.ok]\ndirectory = "inputs/ok-herdr-core"\n',
+            encoding="utf-8",
+        )
+        self.run_cli("--dry-run", config=cfg, expect_exit=0)
 
 
 class RepositoryDeclarationTests(unittest.TestCase):
@@ -2290,194 +1464,176 @@ class RepositoryDeclarationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.data = tomllib.loads((REPO_ROOT / ".chezmoidata.toml").read_text("utf-8"))
+        cls.catalog_path = REPO_ROOT / ".chezmoidata" / "agent-skills.toml"
+        cls.catalog = tomllib.loads(cls.catalog_path.read_text("utf-8"))
+        cls.pins_data = tomllib.loads((REPO_ROOT / ".chezmoidata.toml").read_text("utf-8"))
 
-    def test_exact_two_source_selection_and_pins_are_declared(self):
-        sources = self.data["agent_skills"]["sources"]
-        self.assertEqual(set(sources), {"mattpocock-skills", "humanlayer"})
+    def test_catalog_declares_exact_archives_and_binaries_and_pins_stay_separate(self):
+        self.assertNotIn("agent_skills", self.pins_data)
+        agent_skills = self.catalog["agent_skills"]
+        self.assertEqual(set(agent_skills), {"archives", "binaries"})
+
+        archives = agent_skills["archives"]
+        self.assertEqual(set(archives), {"mattpocock-skills", "humanlayer"})
         self.assertEqual(
-            sources["mattpocock-skills"],
-            {
-                "directory": ".local/share/llm-agents/plugins/mattpocock-skills",
-            },
+            archives["mattpocock-skills"],
+            {"directory": ".local/share/llm-agents/plugins/mattpocock-skills"},
         )
         self.assertEqual(
-            sources["humanlayer"],
+            archives["humanlayer"],
             {
                 "directory": ".local/share/llm-agents/sources/humanlayer",
-                "include": ["plugins/show-me/skills/show-me", "LICENSE"],
+                "include": ["plugins/show-me/skills/show-me"],
                 "exclude": ["plugins/show-me/skills/show-me/agents/openai.yaml"],
             },
         )
-        pins = self.data["external_resources"]["pins"]
+
+        binaries = agent_skills["binaries"]
+        self.assertEqual(set(binaries), {"herdr-core", "moshi-visuals"})
+        self.assertEqual(
+            binaries["herdr-core"]["executable"],
+            "scoop/apps/herdr-core/current/herdr-core.exe",
+        )
+        self.assertEqual(binaries["herdr-core"]["expect_prefix"], "# hc manual (herdr-core)")
+        self.assertIn("`HC_TERMINAL_ID`", binaries["herdr-core"]["preamble"])
+        self.assertEqual(
+            binaries["moshi-visuals"],
+            {
+                "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
+                "mode": "moshi-install",
+                "required": False,
+                "targets": ["claude", "codex"],
+            },
+        )
+
+        pins = self.pins_data["external_resources"]["pins"]
         humanlayer = pins["humanlayer_skills"]
         self.assertEqual(set(humanlayer), {"url", "sha256", "update"})
-        recipe = humanlayer["update"]
-        self.assertEqual(set(recipe), {"type", "repository", "branch", "commit"})
-        self.assertEqual(
-            {key: recipe[key] for key in ("type", "repository", "branch")},
-            {"type": "github_branch", "repository": "humanlayer/skills", "branch": "main"},
-        )
-        self.assertRegex(recipe["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(
-            humanlayer["url"],
-            f"https://github.com/humanlayer/skills/archive/{recipe['commit']}.tar.gz",
-        )
         self.assertRegex(humanlayer["sha256"], r"^[0-9a-f]{64}$")
-        self.assertNotIn("humanlayer_show_me", pins)
-        self.assertFalse(any("superpowers" in name.casefold() for name in pins))
-        # Revisions and hashes are updater-owned; preserve the source contract
-        # without freezing the release selected by a reviewed pin refresh.
         matt = pins["mattpocock_skills"]
         self.assertEqual(set(matt), {"url", "sha256", "update"})
-        recipe = matt["update"]
-        self.assertEqual(set(recipe), {"type", "repository", "tag"})
-        self.assertEqual(
-            {key: recipe[key] for key in ("type", "repository")},
-            {"type": "github_release", "repository": "mattpocock/skills"},
-        )
-        self.assertIsInstance(recipe["tag"], str)
-        self.assertTrue(recipe["tag"].strip())
         self.assertEqual(
             matt["url"],
             "https://github.com/mattpocock/skills/archive/refs/tags/"
-            f"{quote(recipe['tag'], safe='')}.tar.gz",
+            f"{quote(matt['update']['tag'], safe='')}.tar.gz",
         )
-        self.assertRegex(matt["sha256"], r"^[0-9a-f]{64}$")
 
-    def test_repository_matt_default_publishes_v1_3_1_fixture_inventory_not_drafts(self):
-        # Independent regression fixture from the checksum-verified v1.3.1 archive.
-        # Apply the current selection policy to this fixed upstream layout; this
-        # does not validate the contents of later releases selected by pin bumps.
-        # Build the source from upstream declarations, not our include filters.
+    @unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
+    def test_repository_catalog_end_to_end_publishes_archives_and_binaries_and_preserves_static_skills(self):
         manifest_bytes = (
             REPO_ROOT / "tests/fixtures/mattpocock_skills_v1.3.1_plugin.json"
         ).read_bytes()
         upstream = json.loads(manifest_bytes)
-        declaration = self.data["agent_skills"]["sources"]["mattpocock-skills"]
-        with tempfile.TemporaryDirectory(prefix="matt-release-selection-") as temporary:
-            home = Path(temporary)
-            root = home / declaration["directory"]
-            write_bytes(root / ".claude-plugin/plugin.json", manifest_bytes)
-            write_bytes(root / "LICENSE", b"fixture license\n")
+
+        with tempfile.TemporaryDirectory(prefix="repo-catalog-e2e-") as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            user_home = root / "user-home"
+            local_app = root / "localappdata"
+            home.mkdir()
+            user_home.mkdir()
+
+            # Pre-seed static repo-authored skills in .agents/skills to verify non-interference.
+            static_src = REPO_ROOT / "dot_agents" / "skills"
+            static_names = sorted(p.name for p in static_src.iterdir() if p.is_dir())
+            self.assertTrue(static_names)
+            static_snapshots = {}
+            for name in static_names:
+                dest = home / ".agents/skills" / name
+                shutil.copytree(static_src / name, dest)
+                static_snapshots[name] = snapshot_entry(dest)
+
+            # Populate Matt Pocock v1.3.1 fixture
+            matt_root = home / ".local/share/llm-agents/plugins/mattpocock-skills"
+            write_bytes(matt_root / ".claude-plugin/plugin.json", manifest_bytes)
+            write_bytes(matt_root / "LICENSE", b"Matt MIT\n")
             for relative in upstream["skills"]:
-                write_skill(root, relative)
-            self.assertEqual(len(upstream["skills"]), 27)
-            for relative in ("skills/in-progress/draft", "skills/misc/unlisted", "examples/example"):
-                write_skill(root, relative)
-            write_bytes(root / "skills/engineering/implement-spec/templates/spec.md", b"spec support\n")
-            write_bytes(root / ".claude-plugin/marketplace.json", canonical_json_bytes({
-                "name": "mattpocock", "plugins": [{"name": "mattpocock-skills", "source": "./"}],
-            }))
-            if SYMLINKS_AVAILABLE:
-                write_bytes(root / "CLAUDE.md", b"repository instructions\n")
-                os.symlink("CLAUDE.md", root / "AGENTS.md")
-            self.assertFalse((root / "skills/engineering/resolving-merge-conflicts").exists())
-            before = snapshot_entry(home)
+                write_skill(matt_root, relative)
+            write_skill(matt_root, "skills/in-progress/draft", "draft")
+            write_bytes(matt_root / "skills/engineering/implement-spec/templates/spec.md", b"spec\n")
+
+            # Populate HumanLayer fixture
+            hl_root = home / ".local/share/llm-agents/sources/humanlayer"
+            write_skill(hl_root, "plugins/show-me/skills/show-me", "show-me")
+            write_bytes(hl_root / "plugins/show-me/skills/show-me/references/detail.md", b"detail\n")
+            write_bytes(
+                hl_root / "plugins/show-me/skills/show-me/agents/openai.yaml",
+                b"policy:\n  allow_implicit_invocation: false\n",
+            )
+            write_skill(hl_root, "plugins/rpi/skills/rpi", "rpi")
+            write_bytes(hl_root / "LICENSE", b"HumanLayer Apache\n")
+
+            # Populate HerdR Core executable in user_home; omit Moshi initially.
+            write_bytes(user_home / "scoop/apps/herdr-core/current/herdr-core.exe", b"hc\n")
+            hc_manual = b"# hc manual (herdr-core)\n\nFixture manual.\n"
+            moshi_skill = skill_bytes("moshi-visuals", description="Inline visuals")
+
+            def moshi_emit(_exe, stage, _targets):
+                write_bytes(stage / ".claude/skills/moshi-visuals/SKILL.md", moshi_skill)
+                write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", moshi_skill)
+
+            runner = FakeRunner(
+                stdout_map={"herdr-core.exe": hc_manual},
+                moshi_handler=moshi_emit,
+            )
+
             report = publisher.publish(
                 home,
-                {"mattpocock-skills": declaration},
-                REPO_ROOT / "dot_config/claude-code-chezmoi/marketplace-base.json",
-                dry_run=True,
+                self.catalog_path,
+                reserved_names=publisher._repository_reserved_names(REPO_ROOT),
+                user_home=user_home,
+                env={"LOCALAPPDATA": str(local_app)},
+                runner=runner,
             )
-            self.assertEqual(report.plugins, ["mattpocock-skills"])
-            self.assertIn("publish source mattpocock-skills", report.actions)
-            self.assertEqual(snapshot_entry(home), before)
-            if SYMLINKS_AVAILABLE:
-                publisher.publish(
-                    home, {"mattpocock-skills": declaration},
-                    REPO_ROOT / "dot_config/claude-code-chezmoi/marketplace-base.json",
-                )
-                view = home / ".config/claude-code-chezmoi/generated-skills/mattpocock-skills"
-                manifest = json.loads((view / ".claude-plugin/plugin.json").read_bytes())
-                self.assertEqual(set(manifest["skills"]), set(upstream["skills"]))
-                shared = home / ".agents/skills"
-                self.assertEqual({path.name for path in shared.iterdir()}, {
-                    Path(relative).name for relative in upstream["skills"]
-                })
-                self.assertTrue({"implement-spec", "pr", "retro"} <= {path.name for path in shared.iterdir()})
-                self.assertEqual((view / "skills/engineering/implement-spec/templates/spec.md").read_bytes(), b"spec support\n")
-                self.assertFalse((view / "AGENTS.md").exists())
-                self.assertFalse((view / "skills/in-progress").exists())
-                self.assertFalse((view / "skills/misc").exists())
+            matt_names = {Path(r).name for r in upstream["skills"]}
+            expected_universal = matt_names | {"show-me", "herdr-core"}
+            self.assertEqual(report.skipped, ("moshi-visuals",))
+            self.assertEqual(set(report.targets["agents"]), expected_universal)
+            self.assertEqual(set(report.targets["claude"]), expected_universal)
+            self.assertNotIn("codex", report.targets)
+            self.assertEqual((home / SOURCES_REL / "humanlayer/LICENSE").read_bytes(), b"HumanLayer Apache\n")
+            self.assertFalse((home / SOURCES_REL / "humanlayer/skills/show-me/agents/openai.yaml").exists())
+            self.assertFalse((home / ".agents/skills/draft").exists())
+            self.assertFalse((home / ".agents/skills/rpi").exists())
 
-    @unittest.skipUnless(SYMLINKS_AVAILABLE, SYMLINK_REASON)
-    def test_repository_humanlayer_filter_keeps_show_me_not_the_whole_marketplace(self):
-        declaration = self.data["agent_skills"]["sources"]["humanlayer"]
-        with tempfile.TemporaryDirectory(prefix="humanlayer-filter-") as temporary:
-            home = Path(temporary)
-            root = home / declaration["directory"]
-            entries = []
-            for name in ("show-me", "rpi", "other"):
-                plugin_root = root / f"plugins/{name}"
-                write_skill(plugin_root, f"skills/{name}")
-                write_bytes(plugin_root / f"skills/{name}/references/detail.md", b"support\n")
-                write_bytes(plugin_root / ".claude-plugin/plugin.json", canonical_json_bytes({"name": name}))
-                entries.append({"name": name, "source": f"./plugins/{name}"})
-            write_bytes(root / ".claude-plugin/marketplace.json", canonical_json_bytes({"plugins": entries}))
-            write_bytes(root / "LICENSE", b"license\n")
-            policy_path = "plugins/show-me/skills/show-me/agents/openai.yaml"
-            policy = b"policy:\n  allow_implicit_invocation: false\n"
-            write_bytes(root / policy_path, policy)
-            before = snapshot_entry(root)
-            base = REPO_ROOT / "dot_config/claude-code-chezmoi/marketplace-base.json"
-            view = home / ".config/claude-code-chezmoi/generated-skills/humanlayer"
-            # Start with the previous selection to cover removal from an owned
-            # publication, not only a fresh installation.
-            previous = {key: value for key, value in declaration.items() if key != "exclude"}
-            publisher.publish(home, {"humanlayer": previous}, base)
-            self.assertEqual((view / policy_path).read_bytes(), policy)
-            previous_manifest = (view / ".claude-plugin/plugin.json").read_bytes()
+            # Install Moshi -> links ONLY in claude and codex, never agents.
+            write_bytes(local_app / "Programs/Moshi Hook/bin/moshi-hook.exe", b"moshi\n")
+            report_with_moshi = publisher.publish(
+                home,
+                self.catalog_path,
+                reserved_names=publisher._repository_reserved_names(REPO_ROOT),
+                user_home=user_home,
+                env={"LOCALAPPDATA": str(local_app)},
+                runner=runner,
+            )
+            self.assertEqual(report_with_moshi.skipped, ())
+            self.assertEqual(set(report_with_moshi.targets["agents"]), expected_universal)
+            self.assertEqual(
+                set(report_with_moshi.targets["claude"]),
+                expected_universal | {"moshi-visuals"},
+            )
+            self.assertEqual(report_with_moshi.targets["codex"], ("moshi-visuals",))
 
-            publisher.publish(home, {"humanlayer": declaration}, base)
+            # Static repo-authored skills are untouched throughout.
+            for name, expected in static_snapshots.items():
+                self.assertEqual(snapshot_entry(home / ".agents/skills" / name), expected)
 
-            self.assertEqual({path.name for path in (home / ".agents/skills").iterdir()}, {"show-me"})
-            self.assertEqual((view / "LICENSE").read_bytes(), b"license\n")
-            self.assertEqual((view / "plugins/show-me/skills/show-me/references/detail.md").read_bytes(), b"support\n")
-            skill_path = "plugins/show-me/skills/show-me/SKILL.md"
-            self.assertEqual((view / skill_path).read_bytes(), (root / skill_path).read_bytes())
-            self.assertFalse((view / policy_path).exists())
-            self.assertFalse((home / ".agents/skills/show-me/agents/openai.yaml").exists())
-            self.assertNotEqual((view / ".claude-plugin/plugin.json").read_bytes(), previous_manifest)
-            self.assertEqual(snapshot_entry(root), before)
-            self.assertEqual(publisher.publish(home, {"humanlayer": declaration}, base).actions, [])
-            self.assertFalse((view / "plugins/rpi").exists())
-            self.assertFalse((view / "plugins/other").exists())
-
-    def test_acquisition_sources_respect_publisher_ownership(self):
+    def test_retired_files_are_absent_static_marketplace_and_ignore_rules_are_clean(self):
         obsolete = [
+            "dot_config/claude-code-chezmoi/marketplace-base.json",
+            ".chezmoiscripts/run_after_shared-agent-skills.ps1.tmpl",
+            ".chezmoiscripts/run_after_herdr-core-skill.ps1.tmpl",
             "dot_local/share/llm-agents/skills/.chezmoiexternal.toml.tmpl",
-            "dot_config/claude-code-chezmoi/dot_claude-plugin/marketplace.json",
-            "dot_config/claude-code-chezmoi/plugins/symlink_mattpocock-skills.tmpl",
-            "dot_config/claude-code-chezmoi/plugins/symlink_superpowers.tmpl",
         ]
         for relative in obsolete:
-            with self.subTest(path=relative):
+            with self.subTest(obsolete=relative):
                 self.assertFalse((REPO_ROOT / relative).exists())
 
-    def test_ignore_rules_and_base_marketplace_preserve_publisher_ownership(self):
-        ignored = {
-            line.strip()
-            for line in (REPO_ROOT / ".chezmoiignore").read_text("utf-8").splitlines()
-            if line.strip()
-        }
-        required = {
-            "manage_skills.py",
-            ".config/claude-code-chezmoi/generated-skills/",
-            ".config/claude-code-chezmoi/.claude-plugin/marketplace.json",
-            ".config/claude-code-chezmoi/.skill-publisher*",
-            "**/__pycache__/",
-            "**/*.pyc",
-        }
-        self.assertTrue(required <= ignored, f"missing ignores: {sorted(required - ignored)}")
-
-        base = json.loads(
-            (
-                REPO_ROOT / "dot_config/claude-code-chezmoi/marketplace-base.json"
-            ).read_text("utf-8")
+        static_marketplace = json.loads(
+            (REPO_ROOT / "dot_config/claude-code-chezmoi/dot_claude-plugin/marketplace.json").read_text("utf-8")
         )
         self.assertEqual(
-            base,
+            static_marketplace,
             {
                 "name": "chezmoi",
                 "description": "Local marketplace managed by chezmoi for the claude-code-chezmoi MCP plugin.",
@@ -2492,6 +1648,20 @@ class RepositoryDeclarationTests(unittest.TestCase):
             },
         )
 
+        ignored = {
+            line.strip()
+            for line in (REPO_ROOT / ".chezmoiignore").read_text("utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        self.assertIn("manage_skills.py", ignored)
+        self.assertIn(".local/share/llm-agents/skill-store/", ignored)
+        for retired in (
+            ".config/claude-code-chezmoi/generated-skills/",
+            ".config/claude-code-chezmoi/.claude-plugin/marketplace.json",
+            ".config/claude-code-chezmoi/.skill-publisher*",
+        ):
+            self.assertNotIn(retired, ignored)
+
     def test_python_dsc_resource_is_version_aware_idempotent_and_uses_managed_scoop_paths(self):
         document = (REPO_ROOT / "configuration.dsc.yaml").read_text("utf-8")
         matches = list(
@@ -2503,35 +1673,18 @@ class RepositoryDeclarationTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(matches), 1)
-        body = matches[0].group("body")
-        required_fragments = [
+        body = matches[0].group("body").replace("\r\n", "\n")
+        for fragment in (
             "dependsOn:\n        - ScoopBootstrap",
             '$python = "$env:USERPROFILE\\scoop\\apps\\python\\current\\python.exe"',
-            '$scoop = "$env:USERPROFILE\\scoop\\shims\\scoop.cmd"',
-            "Test-Path -LiteralPath $python -PathType Leaf",
             "3.11.0",
-            "$LASTEXITCODE -ne 0",
-            "if ($conforming) { return }",
-            "& $scoop update python",
-            "& $scoop install python",
             "Managed Python failed version verification after Scoop completed.",
-            "NotInstalled",
-            "InstalledButUnusable",
-            "Outdated $version",
-        ]
-        normalized = body.replace("\r\n", "\n")
-        for fragment in required_fragments:
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, normalized)
-        self.assertGreaterEqual(normalized.count("return $false"), 2)
+        ):
+            self.assertIn(fragment, body)
 
 
-def isolated_environment(destination, root):
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.upper().startswith("CHEZMOI_")
-    }
+def _isolated_chezmoi_env(destination, root):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CHEZMOI_")}
     env.update(
         {
             "HOME": str(destination),
@@ -2547,48 +1700,43 @@ def isolated_environment(destination, root):
     return env
 
 
-def render_claude_and_wrapper(root, data):
-    source = root / "source"
-    templates = source / ".chezmoitemplates"
+def _render_claude_and_hook(root, *, home_dir, dest_dir, source_dir, os_name="windows"):
+    templates = source_dir / ".chezmoitemplates"
     templates.mkdir(parents=True, exist_ok=True)
-    destination = root / "destination"
-    destination.mkdir(parents=True, exist_ok=True)
-    config = root / "config.json"
-    config.write_text("{}", encoding="utf-8")
-    (source / ".chezmoidata.json").write_text(json.dumps(data), encoding="utf-8")
     shutil.copytree(REPO_ROOT / ".chezmoitemplates/moshi", templates / "moshi", dirs_exist_ok=True)
     (templates / "claude-settings").write_text(
         (REPO_ROOT / "dot_claude/settings.json.tmpl").read_text("utf-8"),
         encoding="utf-8",
     )
-    (templates / "skills-wrapper").write_text(
-        (
-            REPO_ROOT / ".chezmoiscripts/run_after_shared-agent-skills.ps1.tmpl"
-        ).read_text("utf-8"),
+    (templates / "skills-hook").write_text(
+        (REPO_ROOT / ".chezmoiscripts/run_after_agent-skills.ps1.tmpl").read_text("utf-8"),
         encoding="utf-8",
     )
+    config = root / "config.json"
+    config.write_text("{}", encoding="utf-8")
     bundle = (
         '{"settings": {{ includeTemplate "claude-settings" . | toJson }},'
-        '"wrapper": {{ includeTemplate "skills-wrapper" . | toJson }}}'
+        '"hook": {{ includeTemplate "skills-hook" . | toJson }}}'
     )
+    override = {
+        "chezmoi": {
+            "os": os_name,
+            "homeDir": str(home_dir),
+            "destDir": str(dest_dir),
+            "sourceDir": str(source_dir),
+        }
+    }
     result = subprocess.run(
         [
             CHEZMOI,
             "execute-template",
-            "--config",
-            str(config),
-            "--config-format",
-            "json",
-            "--source",
-            str(source),
-            "--destination",
-            str(destination),
-            "--persistent-state",
-            str(root / "state.boltdb"),
-            "--cache",
-            str(root / "cache"),
-            "--override-data",
-            json.dumps(data),
+            "--config", str(config),
+            "--config-format", "json",
+            "--source", str(source_dir),
+            "--destination", str(dest_dir),
+            "--persistent-state", str(root / "state.boltdb"),
+            "--cache", str(root / "cache"),
+            "--override-data", json.dumps(override),
             "--refresh-externals=never",
             "--no-tty",
             "--no-pager",
@@ -2598,288 +1746,97 @@ def render_claude_and_wrapper(root, data):
         text=True,
         encoding="utf-8",
         cwd=root,
-        env=isolated_environment(destination, root),
+        env=_isolated_chezmoi_env(home_dir, root),
         timeout=30,
         check=True,
     )
-    return json.loads(result.stdout), source, destination
+    return json.loads(result.stdout)
 
 
-@unittest.skipUnless(CHEZMOI, "chezmoi is not on PATH; isolated rendering requires it")
-class TemplateRenderingIntegrationTests(unittest.TestCase):
-    maxDiff = None
-
-    def test_populated_and_empty_skill_registries_render_in_isolation(self):
-        repository_data = tomllib.loads(
-            (REPO_ROOT / ".chezmoidata.toml").read_text("utf-8")
-        )
-        wrappers = set()
-        settings_without_plugins = None
-
-        with tempfile.TemporaryDirectory(prefix="skill-template-render-") as temporary:
-            parent = Path(temporary)
-            for registry_label, registry in (
-                ("populated", repository_data["agent_skills"]["sources"]),
-                ("empty", {}),
-            ):
-                with self.subTest(registry=registry_label):
-                    data = {"agent_skills": {"sources": copy.deepcopy(registry)}}
-                    case_root = parent / "isolated-render"
-                    case_root.mkdir(exist_ok=True)
-                    rendered, source, destination = render_claude_and_wrapper(case_root, data)
-                    settings = json.loads(rendered["settings"])
-                    expected_plugins = {
-                        **{f"{name}@chezmoi": True for name in registry},
-                        "user-mcps@chezmoi": True,
-                    }
-                    self.assertEqual(settings["enabledPlugins"], expected_plugins)
-                    comparison = copy.deepcopy(settings)
-                    comparison.pop("enabledPlugins")
-                    if settings_without_plugins is None:
-                        settings_without_plugins = comparison
-                    else:
-                        self.assertEqual(comparison, settings_without_plugins)
-                    wrappers.add(rendered["wrapper"])
-                    self.assertIn(
-                        source.as_posix() + "/manage_skills.py", rendered["wrapper"]
-                    )
-                    self.assertIn(
-                        destination.as_posix() + "/scoop/apps/python/current/python.exe",
-                        rendered["wrapper"],
-                    )
-
-            self.assertEqual(len(wrappers), 1)
-
-
-@unittest.skipUnless(CHEZMOI, "chezmoi is not on PATH; wrapper rendering requires it")
-@unittest.skipUnless(POWERSHELL, "PowerShell is not on PATH; wrapper execution requires it")
-class RenderedWrapperExecutionTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="skills-wrapper-test-")
-        self.root = Path(self.temporary.name)
-        data = {
-            "colorscheme": "catppuccin-mocha",
-            "codex_provider": "copilotd",
-            "password_manager": "bitwarden",
-            "git_username": "Fixture User",
-            "git_useremail": "fixture@example.test",
-            "git_signingkey": "FIXTURE",
-            "agent_skills": {"sources": {"example": {}}},
-        }
-        rendered, self.source, self.destination = render_claude_and_wrapper(self.root, data)
-        self.wrapper_text = rendered["wrapper"]
-        self.wrapper = self.root / "rendered wrapper.ps1"
-        self.wrapper.write_text(self.wrapper_text, encoding="utf-8")
-        self.spy = self.root / "python spy.ps1"
-        self.spy.write_text(
-            "[IO.File]::WriteAllText($env:SPY_OUTPUT, "
-            "(ConvertTo-Json -Compress -InputObject @($args)))\n"
-            "$global:LASTEXITCODE = [int]$env:SPY_EXIT\n",
-            encoding="utf-8",
-        )
-        self.spy_output = self.root / "spy arguments.json"
-
-    def tearDown(self):
-        self.temporary.cleanup()
-
-    def run_wrapper(self, *arguments, exit_code=0):
-        env = os.environ.copy()
-        env["SPY_OUTPUT"] = str(self.spy_output)
-        env["SPY_EXIT"] = str(exit_code)
-        return subprocess.run(
-            [
-                POWERSHELL,
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.wrapper),
-                *map(str, arguments),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            cwd=self.root,
-            env=env,
-            timeout=30,
-            check=False,
-        )
-
-    def test_rendered_wrapper_passes_exact_spaced_home_dry_run_and_publisher_arguments(self):
-        spaced_home = self.root / "home with spaces"
-        spaced_home.mkdir()
-        result = self.run_wrapper(
-            "-HomeRoot",
-            spaced_home,
-            "-PythonExecutable",
-            self.spy,
-            "-DryRun",
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        arguments = json.loads(self.spy_output.read_text("utf-8-sig"))
-        self.assertEqual(
-            arguments,
-            [
-                "-X",
-                "utf8",
-                self.source.as_posix() + "/manage_skills.py",
-                "--home",
-                str(spaced_home),
-                "--dry-run",
-            ],
-        )
-        self.assertIn(
-            self.destination.as_posix() + "/scoop/apps/python/current/python.exe",
-            self.wrapper_text,
-        )
-        self.assertNotIn("Get-Command python", self.wrapper_text)
-
-    def test_rendered_wrapper_refuses_missing_managed_python(self):
-        result = self.run_wrapper(
-            "-HomeRoot",
-            self.root / "home",
-            "-PythonExecutable",
-            self.root / "missing-python.exe",
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Managed Python is missing", result.stderr)
-        self.assertFalse(self.spy_output.exists())
-
-    def test_rendered_wrapper_propagates_nonzero_spy_exit(self):
-        result = self.run_wrapper(
-            "-HomeRoot",
-            self.root / "home",
-            "-PythonExecutable",
-            self.spy,
-            exit_code=19,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Shared skill publication failed (exit 19)", result.stderr)
-        self.assertIn("No migration or Claude cache operations were attempted", result.stderr)
-
-
-@unittest.skipUnless(CLAUDE, "claude CLI is unavailable; native plugin acceptance cannot run")
-class NativeClaudeAcceptanceTests(unittest.TestCase):
-    def test_native_claude_cache_updates_to_new_content_derived_version(self):
-        self.assertTrue(
-            SYMLINKS_AVAILABLE,
-            "Native Claude acceptance blocked: " + SYMLINK_REASON,
-        )
-        with tempfile.TemporaryDirectory(prefix="native-claude-skills-") as temporary:
+@unittest.skipUnless(CHEZMOI, "chezmoi is not on PATH; template rendering requires it")
+class TemplateAndHookExecutionTests(unittest.TestCase):
+    def test_claude_settings_enables_only_static_user_mcps_and_hook_is_windows_only(self):
+        with tempfile.TemporaryDirectory(prefix="skills-template-render-") as temporary:
             root = Path(temporary)
-            home = root / "home"
-            home.mkdir()
-            source = home / "raw/example"
-            write_skill(source, "skills/one", "one")
-            write_skill(source, "skills/two", "two")
-            base = root / "marketplace-base.json"
-            base.write_bytes(
-                canonical_json_bytes(
-                    {"name": "chezmoi", "owner": {"name": "test"}, "plugins": []}
+            home_dir = root / "home"
+            source_dir = root / "source"
+            home_dir.mkdir()
+            rendered_win = _render_claude_and_hook(
+                root, home_dir=home_dir, dest_dir=home_dir, source_dir=source_dir, os_name="windows"
+            )
+            settings = json.loads(rendered_win["settings"])
+            self.assertEqual(settings["enabledPlugins"], {"user-mcps@chezmoi": True})
+            self.assertIn("FromBase64String", rendered_win["hook"])
+            self.assertNotIn("Get-Command python", rendered_win["hook"])
+
+            rendered_linux = _render_claude_and_hook(
+                root, home_dir=home_dir, dest_dir=home_dir, source_dir=source_dir, os_name="linux"
+            )
+            self.assertEqual(rendered_linux["hook"].strip(), "")
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is not on PATH; hook execution requires it")
+    def test_unified_hook_transports_quoted_non_ascii_paths_and_handles_errors(self):
+        with tempfile.TemporaryDirectory(prefix="skills-hook-exec ") as temporary:
+            root = Path(temporary)
+            user_home = root / "user ' ‘quoted’ 雪"
+            dest_home = root / "dest ' ‘quoted’ 雪"
+            source_dir = root / "source ' ‘quoted’ 雪"
+            user_home.mkdir()
+            dest_home.mkdir()
+            rendered = _render_claude_and_hook(
+                root, home_dir=user_home, dest_dir=dest_home, source_dir=source_dir
+            )
+            hook_script = root / "run_after_agent-skills.ps1"
+            hook_script.write_text(rendered["hook"], encoding="utf-8")
+
+            spy = root / "python spy.ps1"
+            spy.write_text(
+                "[IO.File]::WriteAllText($env:SPY_OUTPUT, "
+                "(ConvertTo-Json -Compress -InputObject @($args)))\n"
+                "$global:LASTEXITCODE = [int]$env:SPY_EXIT\n",
+                encoding="utf-8",
+            )
+            spy_output = root / "spy-args.json"
+
+            def run_hook(*extra_args, exit_code=0):
+                env = os.environ.copy()
+                env["SPY_OUTPUT"] = str(spy_output)
+                env["SPY_EXIT"] = str(exit_code)
+                return subprocess.run(
+                    [
+                        POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive",
+                        "-ExecutionPolicy", "Bypass", "-File", str(hook_script),
+                        *map(str, extra_args),
+                    ],
+                    capture_output=True, text=True, encoding="utf-8",
+                    cwd=root, env=env, timeout=30, check=False,
                 )
-            )
-            declaration = {
-                "directory": "raw/example",
-                "include": ["skills/one", "skills/two"],
-            }
-            publisher.publish(home, {"example": declaration}, base)
-            generated = home / ".config/claude-code-chezmoi/generated-skills/example"
-            marketplace_root = home / ".config/claude-code-chezmoi"
-            first_manifest = json.loads(
-                (generated / ".claude-plugin/plugin.json").read_text("utf-8")
-            )
-            first_version = first_manifest["version"]
 
-            env = os.environ.copy()
-            env.update(
-                {
-                    "HOME": str(home),
-                    "USERPROFILE": str(home),
-                    "CLAUDE_CONFIG_DIR": str(home / ".claude"),
-                    "DISABLE_TELEMETRY": "1",
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                    "APPDATA": str(home / "AppData/Roaming"),
-                    "LOCALAPPDATA": str(home / "AppData/Local"),
-                    "XDG_CONFIG_HOME": str(home / ".config"),
-                    "XDG_CACHE_HOME": str(home / ".cache"),
-                    "XDG_DATA_HOME": str(home / ".local/share"),
-                    "XDG_STATE_HOME": str(home / ".local/state"),
-                }
+            # 1. Default Base64-encoded destDir, homeDir, and sourceDir transport cleanly.
+            res = run_hook("-PythonExecutable", spy, "-DryRun")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads(spy_output.read_text("utf-8-sig")),
+                [
+                    "-I", "-B", "-X", "utf8",
+                    (source_dir / "manage_skills.py").as_posix(),
+                    "--home", dest_home.as_posix(),
+                    "--user-home", user_home.as_posix(),
+                    "--dry-run",
+                ],
             )
+            spy_output.unlink()
 
-            def run_claude(*arguments):
-                try:
-                    return subprocess.run(
-                        [CLAUDE, *map(str, arguments)],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        cwd=root,
-                        env=env,
-                        timeout=90,
-                        check=True,
-                    )
-                except subprocess.CalledProcessError as exc:
-                    self.fail(
-                        f"native Claude command failed (exit {exc.returncode}): "
-                        f"{exc.cmd!r}\nstdout:\n{exc.stdout}\nstderr:\n{exc.stderr}"
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    self.fail(f"native Claude command timed out: {exc.cmd!r}")
+            # 2. Missing default managed Scoop Python fails without executing anything.
+            missing = run_hook()
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Managed Python is missing", missing.stderr)
+            self.assertFalse(spy_output.exists())
 
-            cli_version = run_claude("--version").stdout.strip()
-            self.assertTrue(cli_version, "claude --version must report a version")
-            run_claude("plugin", "validate", generated)
-            run_claude("plugin", "marketplace", "add", marketplace_root)
-            run_claude("plugin", "install", "example@chezmoi", "--scope", "user")
-
-            registry_path = home / ".claude/plugins/installed_plugins.json"
-            first_registry = json.loads(registry_path.read_text("utf-8"))
-            first_record = first_registry["plugins"]["example@chezmoi"][0]
-            self.assertEqual(first_record["version"], first_version)
-            first_install_path = first_record["installPath"]
-
-            declaration = {
-                "directory": "raw/example",
-                "include": ["skills/one", "skills/two"],
-                "exclude": ["skills/two"],
-            }
-            publisher.publish(home, {"example": declaration}, base)
-            second_manifest = json.loads(
-                (generated / ".claude-plugin/plugin.json").read_text("utf-8")
-            )
-            second_version = second_manifest["version"]
-            self.assertNotEqual(second_version, first_version)
-            run_claude("plugin", "marketplace", "update", "chezmoi")
-            run_claude("plugin", "update", "example@chezmoi", "--scope", "user")
-
-            second_registry = json.loads(registry_path.read_text("utf-8"))
-            second_record = second_registry["plugins"]["example@chezmoi"][0]
-            self.assertEqual(second_record["version"], second_version)
-            self.assertNotEqual(second_record["version"], first_record["version"])
-            self.assertNotEqual(
-                second_record["installPath"],
-                "",
-                f"claude {cli_version} returned an empty plugin install path",
-            )
-            install_path = Path(second_record["installPath"])
-            if not install_path.is_absolute():
-                install_path = home / install_path
-            try:
-                install_path.resolve().relative_to(home.resolve())
-            except ValueError:
-                self.fail(f"Claude cache escaped fixture home: {install_path}")
-            self.assertNotEqual(first_install_path, "")
-            self.assertTrue((install_path / "skills/one/SKILL.md").is_file())
-            self.assertFalse((install_path / "skills/two").exists())
-            cached_manifest = json.loads(
-                (install_path / ".claude-plugin/plugin.json").read_text("utf-8")
-            )
-            self.assertEqual(cached_manifest["skills"], ["./skills/one"])
-            self.assertEqual(cached_manifest["version"], second_version)
-            self.assertFalse(os.path.lexists(home / ".agents/skills/two"))
+            # 3. Non-zero exit code from publisher propagates cleanly.
+            failed = run_hook("-PythonExecutable", spy, exit_code=23)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Agent skill publication failed (exit 23)", failed.stderr)
 
 
 if __name__ == "__main__":

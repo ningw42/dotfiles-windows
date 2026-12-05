@@ -108,9 +108,6 @@
   "skipDangerousModePermissionPrompt": true,
   "skipAutoPermissionPrompt": true,
   "enabledPlugins": {
-{{- range $name, $_ := .agent_skills.sources }}
-    {{ printf "%s@chezmoi" $name | quote }}: true,
-{{- end }}
     "user-mcps@chezmoi": true
   },
   "enableWorkflows": true,

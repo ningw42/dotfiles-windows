@@ -1,14 +1,6 @@
 # Resolved external pins and their update recipes.
 # update_externals.py refreshes this data and writes canonical TOML.
 
-[agent_skills.sources.humanlayer]
-directory = ".local/share/llm-agents/sources/humanlayer"
-exclude = ["plugins/show-me/skills/show-me/agents/openai.yaml"]
-include = ["plugins/show-me/skills/show-me", "LICENSE"]
-
-[agent_skills.sources.mattpocock-skills]
-directory = ".local/share/llm-agents/plugins/mattpocock-skills"
-
 [external_resources.pins.alacritty_everforest_dark_medium]
 url = "https://raw.githubusercontent.com/alacritty/alacritty-theme/master/themes/everforest_dark_medium.toml"
 sha256 = "0b6f445b955a8d3972136e47ead1a83ba4985b553e69f6bb9ef293bbf2e5ad27"
