@@ -170,23 +170,23 @@ repository = "mattpocock/skills"
 tag = "v1.3.2"
 
 [external_resources.pins.pi_distribution_windows_arm64]
-url = "https://github.com/ningw42/pi-distribution/releases/download/v26.12.2/pi-distribution-v26.12.2-windows-arm64.tgz"
-sha256 = "0cfca77294f50d8a6edb175c5a79ae07cd714f6034801103028397900c369f4c"
+url = "https://github.com/ningw42/pi-distribution/releases/download/v26.12.6/pi-distribution-v26.12.6-windows-arm64.tgz"
+sha256 = "e1a7d0737fc632e9294d2558602eaa32f07f5d28657b4502b4e5d69a3345a16a"
 
 [external_resources.pins.pi_distribution_windows_arm64.update]
 type = "github_release"
 repository = "ningw42/pi-distribution"
-tag = "v26.12.2"
+tag = "v26.12.6"
 asset = "pi-distribution-{tag}-windows-arm64.tgz"
 
 [external_resources.pins.pi_distribution_windows_x64]
-url = "https://github.com/ningw42/pi-distribution/releases/download/v26.12.2/pi-distribution-v26.12.2-windows-x64.tgz"
-sha256 = "0cfca77294f50d8a6edb175c5a79ae07cd714f6034801103028397900c369f4c"
+url = "https://github.com/ningw42/pi-distribution/releases/download/v26.12.6/pi-distribution-v26.12.6-windows-x64.tgz"
+sha256 = "e1a7d0737fc632e9294d2558602eaa32f07f5d28657b4502b4e5d69a3345a16a"
 
 [external_resources.pins.pi_distribution_windows_x64.update]
 type = "github_release"
 repository = "ningw42/pi-distribution"
-tag = "v26.12.2"
+tag = "v26.12.6"
 asset = "pi-distribution-{tag}-windows-x64.tgz"
 
 [external_resources.pins.yazi_everforest_medium_flavor]
