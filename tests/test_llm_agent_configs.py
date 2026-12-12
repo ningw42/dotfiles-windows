@@ -263,6 +263,11 @@ class ModelCatalogTests(unittest.TestCase):
 
 
 class PiRuntimeConfigTests(unittest.TestCase):
+    def test_subagent_turn_limits_are_in_pi_user_context(self):
+        context = (REPO_ROOT / "dot_pi/agent/AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("(`Agent`, `TaskExecute`), omit `max_turns`", context)
+        self.assertIn("non-binding ceiling (e.g. `1000000`)", context)
+
     def test_pi_builtin_mcp_replaces_the_retired_adapter(self):
         # Built-in MCP reads the shared server configuration; the retired
         # adapter must not introduce a second owner.
@@ -411,18 +416,27 @@ class AgentDefaultTests(unittest.TestCase):
             command = (command_dir / f"{name}.md.tmpl").read_text(encoding="utf-8")
             self.assertIn(f'dot_agents/skills/{name}/SKILL.md', command)
 
-    def test_subagent_policy_is_human_only(self):
-        skill_dir = REPO_ROOT / "dot_agents/skills/subagent-policy"
-        skill = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("name: subagent-policy\n", skill)
-        self.assertIn("disable-model-invocation: true\n", skill)
-        metadata = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
-        self.assertIn('display_name: "Subagent Policy"', metadata)
-        self.assertIn("Use $subagent-policy", metadata)
-        self.assertIn("allow_implicit_invocation: false", metadata)
+    def test_subagent_skills_match_nixfiles_verbatim(self):
+        # SHA-256 of the Git blobs at nixfiles f7c449ba; no sibling checkout required.
+        expected = {
+            "subagent-fanout/SKILL.md": "6dc2f57761d55f4a1c3fcb6670564dbcf041930cc39eb9c8caba22ba1241fdeb",
+            "subagent-fanout/agents/openai.yaml": "4822353bf58985efe7335b410a405a4557ce13f379abc4b19cf79cd29202a875",
+            "subagent-parity/SKILL.md": "54e4af5de8fd8a8a4fd98cb0cc259f99d57904a94293e07608e4f7e0a83290cf",
+            "subagent-parity/agents/openai.yaml": "8ab2bb63a189762d15426c918e8197332639bfa8ddc81d52d24359aa7f02b8d8",
+        }
+        for path, digest in expected.items():
+            with self.subTest(path=path):
+                artifact = REPO_ROOT / "dot_agents/skills" / path
+                self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), digest)
 
-        for name in ("subagent-parity", "subagent-unlimited-turns", "unlimited-subagent-turns"):
+        for name in ("subagent-policy", "subagent-unlimited-turns", "unlimited-subagent-turns"):
             self.assertNotIn(name, USER_SKILLS)
+
+    def test_claude_links_to_the_shared_subagent_skills(self):
+        for name in ("subagent-fanout", "subagent-parity"):
+            with self.subTest(name=name):
+                link = REPO_ROOT / "dot_claude/skills" / f"symlink_{name}"
+                self.assertEqual(link.read_text(encoding="utf-8").strip(), f"../../.agents/skills/{name}")
 
     def test_pi_builtin_agent_routes_match_nixfiles(self):
         generator = (

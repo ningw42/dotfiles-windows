@@ -1,0 +1,6 @@
+interface:
+  display_name: "Subagent Fanout"
+  short_description: "Mirror read-only subagents to specified models and synthesize one summary"
+  default_prompt: "Use $subagent-fanout to mirror read-only subagent spawns to user-specified models."
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,3 @@
+# Keep these shared skill artifacts byte-identical to their nixfiles Git blobs.
+dot_agents/skills/subagent-fanout/** text eol=lf
+dot_agents/skills/subagent-parity/** text eol=lf

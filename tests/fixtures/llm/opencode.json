@@ -40,7 +40,8 @@
       "develop-and-squash": "deny",
       "develop-and-submit-pr": "deny",
       "simplification-review": "deny",
-      "subagent-policy": "deny",
+      "subagent-fanout": "deny",
+      "subagent-parity": "deny",
       "traceability": "deny"
     }
   },
