@@ -146,8 +146,8 @@ input = 4
 input_tokens_above = 272000
 output = 15
 
-[llm.models."gpt-6.2-astra"]
-name = "GPT-6.2 Astra"
+[llm.models."gpt-6.3-astra"]
+name = "GPT-6.3 Astra"
 context_window = 1050000
 max_output = 128000
 thinking = true
@@ -155,13 +155,13 @@ vision = true
 temperature = false
 effort = { levels = ["low","medium","high","xhigh","max"], default = "xhigh" }
 
-[llm.models."gpt-6.2-astra".cost]
+[llm.models."gpt-6.3-astra".cost]
 cache_read = 0.4
 cache_write = 10
 input = 8
 output = 40
 
-[[llm.models."gpt-6.2-astra".cost.tiers]]
+[[llm.models."gpt-6.3-astra".cost.tiers]]
 cache_read = 0.8
 cache_write = 20
 input = 16

@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "magpie-responses/gpt-6.2-astra",
+  "model": "magpie-responses/gpt-6.3-astra",
   "enabled_providers": [
     "magpie-generative-ai",
     "magpie-messages",
@@ -500,7 +500,7 @@
             }
           }
         },
-        "gpt-6.2-astra": {
+        "gpt-6.3-astra": {
           "cost": {
             "cache_read": 0.4,
             "cache_write": 10,
@@ -520,7 +520,7 @@
               "text"
             ]
           },
-          "name": "GPT-6.2 Astra",
+          "name": "GPT-6.3 Astra",
           "options": {
             "reasoningEffort": "xhigh"
           },

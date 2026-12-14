@@ -21,7 +21,7 @@ GPT_MODELS = [
     "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-6.2-sol",
-    "gpt-6.2-astra",
+    "gpt-6.3-astra",
 ]
 HOME_TEMPLATE = '{{ .chezmoi.homeDir | replace "\\\\" "/" }}'
 
@@ -70,7 +70,7 @@ class CodexProviderRoutingTests(unittest.TestCase):
     def test_registry_preserves_selected_endpoint(self):
         config = self.render_config()
         self.assertEqual(config["model_provider"], "copilotd")
-        self.assertEqual(config["model"], "gpt-6.2-astra")
+        self.assertEqual(config["model"], "gpt-6.3-astra")
         provider = config["model_providers"]["copilotd"]
         self.assertEqual(provider["base_url"], "https://copilotd.ningw.net/openai/v1")
         self.assertEqual(provider["wire_api"], "responses")
@@ -113,7 +113,7 @@ class ClaudeConfigTests(unittest.TestCase):
 class ModelCatalogTests(unittest.TestCase):
     def test_opencode_policy_matches_nixfiles_projection(self):
         config = load_opencode_config()
-        self.assertEqual(config["model"], "magpie-responses/gpt-6.2-astra")
+        self.assertEqual(config["model"], "magpie-responses/gpt-6.3-astra")
         # OpenCode 2.2+ honors the environment's Claude-only exclusion; keep
         # native discovery rather than disabling its compatibility scanner.
         self.assertNotIn("plugins", config)
@@ -124,7 +124,7 @@ class ModelCatalogTests(unittest.TestCase):
     def test_pi_cycle_defaults_match_nixfiles_projection(self):
         settings = load_json("dot_pi/agent/settings.json")
         self.assertEqual(settings["defaultProvider"], "magpie-responses")
-        self.assertEqual(settings["defaultModel"], "gpt-6.2-astra")
+        self.assertEqual(settings["defaultModel"], "gpt-6.3-astra")
         self.assertEqual(settings["defaultThinkingLevel"], "xhigh")
         self.assertEqual(
             settings["enabledModels"],
@@ -171,7 +171,7 @@ class ModelCatalogTests(unittest.TestCase):
                     self.assertNotIn("none", oc_model["variants"])
 
     def test_pi_provider_metadata_matches_nixfiles_snapshot(self):
-        # Reviewed nixfiles 98d4418 projection; normalize only credential retrieval.
+        # Reviewed nixfiles 436a8cc projection; normalize only credential retrieval.
         providers = json.loads(json.dumps(load_json("dot_pi/agent/models.json")["providers"]))
         for provider in providers.values():
             self.assertTrue(provider["apiKey"].startswith("!"))
@@ -181,7 +181,7 @@ class ModelCatalogTests(unittest.TestCase):
         ).encode("utf-8")
         self.assertEqual(
             hashlib.sha256(snapshot).hexdigest(),
-            "b44ba69a0e29e054e2fa4dd98d0736bd516cf864cf534eb63f14d82814d11a70",
+            "20b1cc67f58d6fe26eae6c2f098aaed056d18cf1cf8d3edf99d9025da5654b2e",
         )
 
     def test_pi_configured_routes_reference_registered_models(self):
@@ -237,14 +237,14 @@ class ModelCatalogTests(unittest.TestCase):
                         "cache_read": cost["cacheRead"], "cache_write": cost["cacheWrite"],
                     })
 
-    def test_gpt_62_replaces_old_pi_and_opencode_models(self):
+    def test_current_sol_and_astra_replace_retired_pi_and_opencode_models(self):
         pi = load_json("dot_pi/agent/models.json")["providers"]["magpie-responses"]
         pi_models = {model["id"]: model for model in pi["models"]}
         oc_models = load_opencode_config()["provider"]["magpie-responses"]["models"]
-        for retired in ("gpt-6.1-sol", "gpt-6-astra"):
+        for retired in ("gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"):
             self.assertNotIn(retired, pi_models)
             self.assertNotIn(retired, oc_models)
-        for model_id in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        for model_id in ("gpt-6.2-sol", "gpt-6.3-astra"):
             with self.subTest(model=model_id):
                 self.assertIsNone(pi_models[model_id]["thinkingLevelMap"]["off"])
                 self.assertFalse(oc_models[model_id]["temperature"])
@@ -394,16 +394,16 @@ class AgentDefaultTests(unittest.TestCase):
             / "readonly_Documents/PowerShell/Microsoft.PowerShell_profile.ps1.tmpl"
         ).read_text(encoding="utf-8")
 
-        self.assertEqual(opencode["model"], "magpie-responses/gpt-6.2-astra")
+        self.assertEqual(opencode["model"], "magpie-responses/gpt-6.3-astra")
         self.assertEqual(
-            opencode["provider"]["magpie-responses"]["models"]["gpt-6.2-astra"]["options"]["reasoningEffort"],
+            opencode["provider"]["magpie-responses"]["models"]["gpt-6.3-astra"]["options"]["reasoningEffort"],
             "xhigh",
         )
-        self.assertEqual(pi["defaultModel"], "gpt-6.2-astra")
+        self.assertEqual(pi["defaultModel"], "gpt-6.3-astra")
         self.assertEqual(pi["defaultThinkingLevel"], "xhigh")
-        self.assertEqual(copilot["model"], "gpt-6.2-astra")
+        self.assertEqual(copilot["model"], "gpt-6.3-astra")
         self.assertEqual(copilot["effortLevel"], "xhigh")
-        self.assertRegex(codex, r'(?m)^model = "gpt-6.2-astra"$')
+        self.assertRegex(codex, r'(?m)^model = "gpt-6\.3-astra"$')
         self.assertRegex(codex, r'(?m)^model_reasoning_effort = "xhigh"$')
         self.assertIn('claude --model "claude-opus-5-5[1m]"', profile)
 
@@ -444,7 +444,7 @@ class AgentDefaultTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertEqual(load_pi_builtin_agent_routes(), {
             "Explore": "magpie-responses/gpt-5.6-sol",
-            "Plan": "magpie-responses/gpt-6.2-astra",
+            "Plan": "magpie-responses/gpt-6.3-astra",
         })
         self.assertRegex(
             generator,
@@ -456,7 +456,7 @@ class AgentDefaultTests(unittest.TestCase):
             "tiers": {
                 "small": "magpie-responses/gpt-5.6-sol:max",
                 "medium": "magpie-responses/gpt-6.2-sol:max",
-                "big": "magpie-responses/gpt-6.2-astra:max",
+                "big": "magpie-responses/gpt-6.3-astra:max",
             },
         })
 
