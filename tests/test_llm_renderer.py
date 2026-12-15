@@ -37,14 +37,14 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(set(self.data), {"providers", "models", "harnesses"})
         self.assertEqual(set(self.data["providers"]), {"copilotd", "magpie", "deepseek"})
         self.assertEqual(sum(len(p["endpoints"]) for p in self.data["providers"].values()), 7)
-        self.assertEqual(len(self.data["models"]), 12)
+        self.assertEqual(len(self.data["models"]), 14)
         self.assertNotEqual(id(self.data["harnesses"]["pi"]["bindings"]),
                             id(self.data["harnesses"]["opencode"]["bindings"]))
 
     def test_pi_snapshot_matches_nixfiles_except_auth(self):
         expected = json.loads((FIXTURES / "pi-models.json").read_text(encoding="utf-8"))
         actual = self.render("pi-models")
-        self.assertEqual(sum(len(p["models"]) for p in actual["providers"].values()), 12)
+        self.assertEqual(sum(len(p["models"]) for p in actual["providers"].values()), 14)
         for name, provider in actual["providers"].items():
             self.assertTrue(provider["apiKey"].startswith('!"' + PWSH + '"'))
             provider["apiKey"] = expected["providers"][name]["apiKey"]
@@ -70,6 +70,8 @@ class RendererTests(unittest.TestCase):
                 "magpie-messages/claude-sonnet-5-5:high", "magpie-messages/claude-opus-5-5:medium",
                 "magpie-generative-ai/gemini-4-argon:medium",
                 "magpie-generative-ai/gemini-4-neon:xhigh",
+                "magpie-generative-ai/gemini-4-carbon:high",
+                "magpie-generative-ai/gemini-4-hydrogen:xhigh",
             ],
         })
         self.assertEqual(self.render("pi-tiers"), {"tiers": {

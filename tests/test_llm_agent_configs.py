@@ -138,6 +138,8 @@ class ModelCatalogTests(unittest.TestCase):
                 "magpie-messages/claude-opus-5-5:medium",
                 "magpie-generative-ai/gemini-4-argon:medium",
                 "magpie-generative-ai/gemini-4-neon:xhigh",
+                "magpie-generative-ai/gemini-4-carbon:high",
+                "magpie-generative-ai/gemini-4-hydrogen:xhigh",
             ],
         )
 
@@ -171,7 +173,7 @@ class ModelCatalogTests(unittest.TestCase):
                     self.assertNotIn("none", oc_model["variants"])
 
     def test_pi_provider_metadata_matches_nixfiles_snapshot(self):
-        # Reviewed nixfiles 436a8cc projection; normalize only credential retrieval.
+        # Reviewed nixfiles 436a8cc projection plus 1f7eb8c; normalize only credential retrieval.
         providers = json.loads(json.dumps(load_json("dot_pi/agent/models.json")["providers"]))
         for provider in providers.values():
             self.assertTrue(provider["apiKey"].startswith("!"))
@@ -181,7 +183,7 @@ class ModelCatalogTests(unittest.TestCase):
         ).encode("utf-8")
         self.assertEqual(
             hashlib.sha256(snapshot).hexdigest(),
-            "20b1cc67f58d6fe26eae6c2f098aaed056d18cf1cf8d3edf99d9025da5654b2e",
+            "dbb90c0c2cf7ad85ad6a58657de1db8cd4ae332df670b024f665b5248f1472b5",
         )
 
     def test_pi_configured_routes_reference_registered_models(self):

@@ -152,6 +152,112 @@
               }
             }
           }
+        },
+        "gemini-4-carbon": {
+          "cost": {
+            "cache_read": 0.2,
+            "cache_write": 0,
+            "input": 4,
+            "output": 20
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 64000
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "name": "Gemini 4 Carbon",
+          "options": {
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingLevel": "high"
+            }
+          },
+          "reasoning": true,
+          "temperature": false,
+          "variants": {
+            "low": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "low"
+              }
+            },
+            "medium": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "medium"
+              }
+            },
+            "high": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "high"
+              }
+            }
+          }
+        },
+        "gemini-4-hydrogen": {
+          "cost": {
+            "cache_read": 0.075,
+            "cache_write": 0,
+            "input": 1.5,
+            "output": 7.5
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "name": "Gemini 4 Hydrogen",
+          "options": {
+            "thinkingConfig": {
+              "includeThoughts": true,
+              "thinkingLevel": "xhigh"
+            }
+          },
+          "reasoning": true,
+          "temperature": false,
+          "variants": {
+            "low": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "low"
+              }
+            },
+            "medium": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "medium"
+              }
+            },
+            "high": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "high"
+              }
+            },
+            "xhigh": {
+              "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "xhigh"
+              }
+            }
+          }
         }
       },
       "name": "magpie (Generative AI)",

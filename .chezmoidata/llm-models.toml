@@ -15,6 +15,8 @@ cache_write = 0
 input = 2
 output = 10
 
+# Neon, Carbon and Hydrogen use copilotd's /models limits and models.dev's
+# github-copilot metadata and rates. Default to the highest supported effort.
 [llm.models."gemini-4-neon"]
 name = "Gemini 4 Neon"
 context_window = 1048576
@@ -29,6 +31,36 @@ cache_read = 0.15
 cache_write = 0
 input = 3
 output = 15
+
+[llm.models."gemini-4-carbon"]
+name = "Gemini 4 Carbon"
+context_window = 1000000
+max_output = 64000
+thinking = true
+vision = true
+temperature = false
+effort = { levels = ["low","medium","high"], default = "high" }
+
+[llm.models."gemini-4-carbon".cost]
+cache_read = 0.2
+cache_write = 0
+input = 4
+output = 20
+
+[llm.models."gemini-4-hydrogen"]
+name = "Gemini 4 Hydrogen"
+context_window = 1048576
+max_output = 65536
+thinking = true
+vision = true
+temperature = false
+effort = { levels = ["low","medium","high","xhigh"], default = "xhigh" }
+
+[llm.models."gemini-4-hydrogen".cost]
+cache_read = 0.075
+cache_write = 0
+input = 1.5
+output = 7.5
 
 [llm.models."claude-haiku-5-5"]
 name = "Claude Haiku 5.5"
