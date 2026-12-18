@@ -113,7 +113,8 @@ class MoshiHooksTests(unittest.TestCase):
                     process.assert_called_once()
 
     def test_publishes_only_seven_hooks_without_touching_shared_settings_or_skills(self):
-        for key in (*hooks.SHARED, '.config/opencode/cli.json', '.copilot/hooks/herdr.json'):
+        shared = (*hooks.SHARED, '.config/opencode/cli.json', '.copilot/hooks/other.json')
+        for key in shared:
             put(self.home / key, 'keep')
         self.publish()
         for key in HOOK_OUTPUTS:
@@ -126,7 +127,7 @@ class MoshiHooksTests(unittest.TestCase):
         before = [p.stat().st_mtime_ns for p in paths]
         self.publish()
         self.assertEqual(before, [p.stat().st_mtime_ns for p in paths])
-        for key in (*hooks.SHARED, '.config/opencode/cli.json', '.copilot/hooks/herdr.json'):
+        for key in shared:
             self.assertEqual((self.home / key).read_text(), 'keep')
         with (self.stage / PI).open('a', encoding='utf-8') as f:
             f.write('// compatible update')

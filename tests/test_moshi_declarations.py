@@ -93,9 +93,9 @@ class MoshiDeclarationTests(unittest.TestCase):
         base_claude, base_hooks, base_config = self.configs()
         self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", base_claude["env"])
         self.assertNotIn("daemon_auto_start", base_config["features"])
-        self.assertEqual(set(base_claude["hooks"]), {"SessionStart", "PreToolUse", "Notification"})
-        self.assertEqual(set(base_hooks), {"SessionStart", "PreToolUse"})
-        self.assertEqual(len(base_config["hooks"]["state"]), 2)
+        self.assertEqual(set(base_claude["hooks"]), {"PreToolUse", "Notification"})
+        self.assertEqual(set(base_hooks), {"PreToolUse"})
+        self.assertEqual(len(base_config["hooks"]["state"]), 1)
 
         self.exe.touch()
         # Never grant trust based on an existing/deployed hooks.json.

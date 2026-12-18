@@ -263,6 +263,3 @@ type = "github_release"
 repository = "dj95/zjstatus"
 tag = "v0.25.0"
 asset = "zjstatus.wasm"
-
-[herdr]
-opencode_pure_v2 = false

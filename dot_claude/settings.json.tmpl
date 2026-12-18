@@ -31,20 +31,6 @@
     "defaultMode": "auto"
   },
   "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "^(startup|resume|clear|compact|fork)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{{ .chezmoi.homeDir | replace "\\" "/" }}/.claude/hooks/herdr-agent-state.ps1\" session",
-            "timeout": 10
-          }
-        ]
-      }{{- range index $moshiHooks "SessionStart" }},
-      {{ . | mustToPrettyJson | indent 6 | trim }}
-      {{- end }}
-    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
@@ -82,7 +68,7 @@
       }{{- range index $moshiHooks "Notification" }},
       {{ . | mustToPrettyJson | indent 6 | trim }}
       {{- end }}
-    ]{{- range $event, $groups := omit $moshiHooks "SessionStart" "PreToolUse" "Notification" }},
+    ]{{- range $event, $groups := omit $moshiHooks "PreToolUse" "Notification" }},
     {{ $event | toJson }}: {{ $groups | mustToPrettyJson | indent 4 | trim }}
     {{- end }}
   },

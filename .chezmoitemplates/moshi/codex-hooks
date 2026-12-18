@@ -9,23 +9,10 @@
             "command": "rtk hook codex"
           }
         ]
-      }{{- range index .moshiHooks "PreToolUse" }},
+      }{{- range index . "PreToolUse" }},
       {{ . | mustToPrettyJson | indent 6 | trim }}
       {{- end }}
-    ],
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{{ .home | replace "\\" "/" }}/.codex/herdr-agent-state.ps1\" session",
-            "timeout": 10
-          }
-        ]
-      }{{- range index .moshiHooks "SessionStart" }},
-      {{ . | mustToPrettyJson | indent 6 | trim }}
-      {{- end }}
-    ]{{- range $event, $groups := omit .moshiHooks "PreToolUse" "SessionStart" }},
+    ]{{- range $event, $groups := omit . "PreToolUse" }},
     {{ $event | toJson }}: {{ $groups | mustToPrettyJson | indent 4 | trim }}
     {{- end }}
   }

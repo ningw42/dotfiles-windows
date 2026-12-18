@@ -1,21 +1,21 @@
 {{/* HerdR v0.1.18 treats keys.json as the entire keymap.
 Once HerdR merges user shortcuts over its built-in defaults, remove both blocks
-labeled "Unchanged desktop defaults" and keep only the TUI additions and overrides. */ -}}
+labeled "Unchanged desktop defaults" and keep only the custom shortcuts and overrides. */ -}}
 {
   "global": {
-{{- /* TUI additions (AppData/Roaming/herdr/config.toml): Ctrl+B prefix sequences and Alt+N. */}}
+{{- /* Ctrl+B prefix sequences and Alt+N. */}}
     "ctrl-b g": "mod.open:picker",
     "ctrl-b c": "tab.new",
     "ctrl-b n": "tab.next",
     "ctrl-b p": "tab.prev",
     "ctrl-b alt-g": { "command": "pane.split", "args": { "direction": "right", "argv": ["lazygit"] } },
     "alt-n": "tab.new",
-{{- /* TUI overrides: Alt+Left/Right switch tabs instead of panes; Alt+Up/Down switch spaces instead of agents. */}}
+{{- /* Alt+Left/Right switch tabs instead of panes; Alt+Up/Down switch spaces instead of agents. */}}
     "alt-right": "tab.next",
     "alt-left": "tab.prev",
     "alt-down": "space.next",
     "alt-up": "space.prev",
-{{- /* TUI additions: keep agent navigation on Alt+Shift+Up/Down. */}}
+{{- /* Keep agent navigation on Alt+Shift+Up/Down. */}}
     "alt-shift-down": "agent.next",
     "alt-shift-up": "agent.prev",
 {{- /* Unchanged desktop defaults from herdrdev/herdr-app v0.1.18 (defaults/keys.json). */}}

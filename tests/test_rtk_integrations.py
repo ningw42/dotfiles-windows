@@ -24,11 +24,11 @@ RTK = shutil.which("rtk")
 
 @unittest.skipUnless(CHEZMOI, "chezmoi is required for real template rendering")
 class CodexRtkConfigTests(unittest.TestCase):
-    def test_native_rewrite_hook_is_trusted_without_changing_auth_or_herdr(self):
+    def test_native_rewrite_hook_is_trusted_without_changing_auth(self):
         home = Path("C:/Users/home with spaces")
         hooks = json.loads(render_template("dot_codex/hooks.json.tmpl", home=str(home)))["hooks"]
         settings = tomllib.loads(render_template("dot_codex/config.toml.tmpl", home=str(home)))
-        self.assertEqual(set(hooks), {"SessionStart", "PreToolUse"})
+        self.assertEqual(set(hooks), {"PreToolUse"})
         group = hooks["PreToolUse"][0]
         self.assertEqual(group, {
             "matcher": "Bash",
@@ -51,27 +51,9 @@ class CodexRtkConfigTests(unittest.TestCase):
         ).encode("utf-8")).hexdigest()
         hook_path = str(home / ".codex" / "hooks.json")
         trust = settings["hooks"]["state"]
-        self.assertEqual(
-            trust[f"{hook_path}:pre_tool_use:0:0"]["trusted_hash"],
-            f"sha256:{digest}",
-        )
-        self.assertEqual(len(trust), 2)
-        self.assertEqual(
-            trust[f"{hook_path}:session_start:0:0"]["trusted_hash"],
-            "sha256:06548a65d143720b4561305061a21564fd877484854338649a2f447e27994852",
-        )
-        # The trust hash is tied to this reviewed definition, not merely
-        # the script filename. Changes require a new native hooks/list hash.
-        self.assertEqual(hooks["SessionStart"], [{
-            "hooks": [{
-                "type": "command",
-                "command": (
-                    "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass "
-                    f'-File "{home.as_posix()}/.codex/herdr-agent-state.ps1" session'
-                ),
-                "timeout": 10,
-            }],
-        }])
+        self.assertEqual(trust, {
+            f"{hook_path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"},
+        })
         self.assertTrue(settings["features"]["hooks"])
         self.assertEqual(settings["model_provider"], "copilotd")
         self.assertEqual(

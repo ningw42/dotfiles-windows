@@ -2,7 +2,6 @@ import hashlib
 import json
 import re
 import shutil
-import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -13,7 +12,6 @@ from llm_test_support import render_template
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHEZMOI = shutil.which("chezmoi")
-POWERSHELL = shutil.which("pwsh")
 USER_SKILLS = {
     path.parent.name for path in (REPO_ROOT / "dot_agents/skills").glob("*/SKILL.md")
 }
@@ -120,6 +118,12 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertNotIn("skills", config)
         self.assertEqual(config["enabled_providers"], sorted(config["provider"]))
         self.assertEqual(config["permission"]["skill"], {name: "deny" for name in USER_SKILLS})
+
+    def test_opencode_cli_preferences(self):
+        self.assertEqual(load_json("dot_config/opencode/cli.json"), {
+            "$schema": "https://opencode.ai/v2/cli.json",
+            "theme": {"name": "catppuccin"},
+        })
 
     def test_pi_cycle_defaults_match_nixfiles_projection(self):
         settings = load_json("dot_pi/agent/settings.json")
@@ -339,30 +343,6 @@ class PiRuntimeConfigTests(unittest.TestCase):
 
 
 class AgentDefaultTests(unittest.TestCase):
-    @unittest.skipUnless(POWERSHELL, "PowerShell 7 is required for launcher tests")
-    def test_herdr_shortcut_forwards_arguments_like_nixfiles_alias(self):
-        profile = (
-            REPO_ROOT
-            / "readonly_Documents/PowerShell/Microsoft.PowerShell_profile.ps1.tmpl"
-        ).read_text(encoding="utf-8")
-        launcher = re.search(r"(?ms)^Function hdr\n\{.*?^\}", profile)
-        self.assertIsNotNone(launcher, "the hdr launcher is missing")
-        # Exercise only the launcher with a stub, never load the real profile
-        # (which renders secrets) or start an actual HerdR session.
-        result = subprocess.run(
-            [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-             "$ErrorActionPreference = 'Stop'\n"
-             "function herdr { ConvertTo-Json -InputObject @($args) -Compress }\n"
-             + launcher.group()
-             + "\nhdr --help 'a space' '' '路径; $(not-a-command)' '\"quoted\"'\n"],
-            capture_output=True, text=True, encoding="utf-8", timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            json.loads(result.stdout),
-            ["--help", "a space", "", "路径; $(not-a-command)", '"quoted"'],
-        )
-
     def test_copilot_behavior_settings_match_nixfiles(self):
         settings = json.loads(
             (REPO_ROOT / "dot_copilot/settings.json.tmpl")

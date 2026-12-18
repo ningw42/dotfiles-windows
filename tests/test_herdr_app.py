@@ -1,9 +1,8 @@
-"""Check the HerdR desktop defaults and parity with the declared TUI shortcuts."""
+"""Check the HerdR desktop defaults and custom shortcuts."""
 
 import json
 import os
 import subprocess
-import tomllib
 import unittest
 from pathlib import Path
 
@@ -28,30 +27,22 @@ class HerdrAppKeymapTests(unittest.TestCase):
     def setUpClass(cls):
         cls.keys = json.loads(render_template(APP / "keys.json.tmpl"))
 
-    def test_tui_shortcuts_reach_the_corresponding_desktop_actions(self):
-        tui = tomllib.loads((ROOT / "AppData/Roaming/herdr/config.toml").read_text("utf-8"))["keys"]
-        keys = self.keys
-        actions = {
-            "goto": "mod.open:picker",
-            "new_tab": "tab.new",
-            "next_tab": "tab.next", "previous_tab": "tab.prev",
-            "next_workspace": "space.next", "previous_workspace": "space.prev",
-            "next_agent": "agent.next", "previous_agent": "agent.prev",
+    def test_custom_shortcuts_are_available_even_with_terminal_focus(self):
+        shortcuts = {
+            "ctrl-b g": "mod.open:picker",
+            "ctrl-b c": "tab.new", "alt-n": "tab.new",
+            "ctrl-b n": "tab.next", "alt-right": "tab.next",
+            "ctrl-b p": "tab.prev", "alt-left": "tab.prev",
+            "alt-down": "space.next", "alt-up": "space.prev",
+            "alt-shift-down": "agent.next", "alt-shift-up": "agent.prev",
+            "ctrl-b alt-g": {
+                "command": "pane.split", "args": {"direction": "right", "argv": ["lazygit"]},
+            },
         }
-
-        def check_binding(shortcut, expected):
-            prefix = tui["prefix"].replace("+", "-")
-            binding = shortcut.replace("prefix+", prefix + " ").replace("+", "-")
+        for binding, expected in shortcuts.items():
             with self.subTest(binding=binding):
-                self.assertEqual(keys["global"][binding], expected)
-                self.assertNotIn(binding, keys["terminal"], "terminal focus shadows the global binding")
-
-        for action, expected in actions.items():
-            shortcuts = tui[action]
-            for shortcut in [shortcuts] if isinstance(shortcuts, str) else shortcuts:
-                check_binding(shortcut, expected)
-        lazygit = next(c for c in tui["command"] if c["command"] == "lazygit")
-        check_binding(lazygit["key"], {"command": "pane.split", "args": {"direction": "right", "argv": ["lazygit"]}})
+                self.assertEqual(self.keys["global"][binding], expected)
+                self.assertNotIn(binding, self.keys["terminal"], "terminal focus shadows the global binding")
 
     def test_arrow_overrides_leave_pane_navigation_and_terminal_shortcuts_available(self):
         keys = self.keys

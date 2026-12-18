@@ -1,9 +1,3 @@
-# Stop publishing HerdR's OpenCode TUI marker only when HerdR supports a
-# cli.json-only setup. Keep this in sync with run_onchange_herdr-integrations.
-{{- if .herdr.opencode_pure_v2 }}
-.config/opencode/tui.jsonc
-{{- end }}
-
 # These externals are managed only while Gruvbox is selected. Remove them on
 # a switch to another scheme, never while they are active.
 {{- if ne .colorscheme "gruvbox-dark" }}
