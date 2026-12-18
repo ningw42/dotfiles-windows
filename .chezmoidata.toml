@@ -94,13 +94,14 @@ url = "https://raw.githubusercontent.com/catppuccin/glamour/main/themes/catppucc
 sha256 = "e11c510590cedaf260f331d1c45a75ef6353f3a07ca1317b7cc01d0745f9c396"
 
 [external_resources.pins.catppuccin_herdr_app]
-url = "https://github.com/edsvo/herdr-catppuccin/archive/refs/tags/v1.0.0.tar.gz"
-sha256 = "36c3462b336fb8cf5a18b6bf18604a41a9753eaa0fcefce7ceaf7e3febba7e9b"
+url = "https://github.com/haksolot/catppuccin-herdr/archive/57343273b93a76856669e919ce406d565e3d7fe7.tar.gz"
+sha256 = "2e736f095fc9fb1d5e3c827469ecfd05aa522f4bb0244840fd0e8558abfd550c"
 
 [external_resources.pins.catppuccin_herdr_app.update]
-type = "github_release"
-repository = "edsvo/herdr-catppuccin"
-tag = "v1.0.0"
+type = "github_branch"
+repository = "haksolot/catppuccin-herdr"
+branch = "main"
+commit = "57343273b93a76856669e919ce406d565e3d7fe7"
 
 [external_resources.pins.catppuccin_lazygit_frappe_blue]
 url = "https://raw.githubusercontent.com/catppuccin/lazygit/main/themes-mergable/frappe/blue.yml"
