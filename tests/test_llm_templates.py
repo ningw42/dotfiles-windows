@@ -33,7 +33,6 @@ class McpTemplateTests(unittest.TestCase):
         stdio = {"command": "cua-driver", "args": ["mcp"]}
         expected = {
             "pi": stdio,
-            "codex": stdio,
             "claude": {"type": "stdio", **stdio},
             "copilot": {"type": "local", **stdio},
             "opencode": {"type": "local", "command": ["cua-driver", "mcp"], "enabled": True},
@@ -41,9 +40,15 @@ class McpTemplateTests(unittest.TestCase):
         for client in self.templates:
             with self.subTest(client=client):
                 servers = self.servers(client)
-                self.assertEqual(servers["cua-driver"], expected[client])
                 self.assertEqual("github" in servers, client != "copilot")
-                self.assertNotIn("cua-driver", self.servers(client, **{"cua-driver": {"agents": {client: False}}}))
+                if client == "codex":
+                    self.assertNotIn("cua-driver", servers)
+                    opted_in = self.servers(client, **{"cua-driver": {"agents": {"codex": True}}})
+                    self.assertEqual(opted_in["cua-driver"], stdio)
+                else:
+                    self.assertEqual(servers["cua-driver"], expected[client])
+                    opted_out = self.servers(client, **{"cua-driver": {"agents": {client: False}}})
+                    self.assertNotIn("cua-driver", opted_out)
 
     def test_toggles_omit_servers_only_for_the_named_agents(self):
         flags = {"pi": False, "claude": False, "opencode": True}
