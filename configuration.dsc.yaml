@@ -67,6 +67,24 @@ properties:
           $buckets = & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket list 2>&1 | Out-String
           @{ Result = if ($buckets -match 'versions') { 'Installed' } else { 'NotInstalled' } }
 
+    # Custom buckets need Git from ScoopCoreTools to clone the repository.
+    - resource: PSDscResources/Script
+      id: ScoopBucketPersonal
+      dependsOn:
+        - ScoopCoreTools
+      directives:
+        description: Add Scoop personal bucket
+        allowPrerelease: true
+      settings:
+        TestScript: |
+          $buckets = & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket list 2>&1 | Out-String
+          $buckets -match 'personal'
+        SetScript: |
+          & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket add personal https://github.com/ningw42/scoop-bucket
+        GetScript: |
+          $buckets = & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket list 2>&1 | Out-String
+          @{ Result = if ($buckets -match 'personal') { 'Installed' } else { 'NotInstalled' } }
+
     # ============================================================
     # Scoop CLI Tools
     # ============================================================
