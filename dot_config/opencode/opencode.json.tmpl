@@ -1,3 +1,4 @@
 {{- $base := includeTemplate "llm/opencode-base.json" . | fromJson -}}
 {{- $llm := includeTemplate "llm/render.json.tmpl" (dict "root" . "target" "opencode") | fromJson -}}
-{{- mergeOverwrite $base $llm | toPrettyJson }}
+{{- $servers := includeTemplate "llm/mcp-servers" (dict "servers" .mcp.servers "target" "opencode") | mustFromJson -}}
+{{- mergeOverwrite $base $llm (dict "mcp" $servers) | mustToPrettyJson }}

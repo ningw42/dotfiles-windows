@@ -14,8 +14,55 @@ from llm_test_support import CHEZMOI, POWERSHELL, REPO_ROOT, prepare_source, ren
 
 
 @unittest.skipUnless(CHEZMOI, "chezmoi is required")
+class McpTemplateTests(unittest.TestCase):
+    templates = {
+        "claude": "dot_config/claude-code-chezmoi/plugins/user-mcps/dot_mcp.json.tmpl",
+        "codex": "dot_codex/config.toml.tmpl",
+        "copilot": "dot_copilot/mcp-config.json.tmpl",
+        "opencode": "dot_config/opencode/opencode.json.tmpl",
+        "pi": "dot_pi/agent/readonly_mcp.json.tmpl",
+    }
+
+    def servers(self, client, **overrides):
+        rendered = render_template(self.templates[client], extra_data={"mcp": {"servers": overrides}})
+        if client == "codex":
+            return tomllib.loads(rendered)["mcp_servers"]
+        return json.loads(rendered)["mcp" if client == "opencode" else "mcpServers"]
+
+    def test_cua_uses_native_stdio_without_tool_filters(self):
+        stdio = {"command": "cua-driver", "args": ["mcp"]}
+        expected = {
+            "pi": stdio,
+            "codex": stdio,
+            "claude": {"type": "stdio", **stdio},
+            "copilot": {"type": "local", **stdio},
+            "opencode": {"type": "local", "command": ["cua-driver", "mcp"], "enabled": True},
+        }
+        for client in self.templates:
+            with self.subTest(client=client):
+                servers = self.servers(client)
+                self.assertEqual(servers["cua-driver"], expected[client])
+                self.assertEqual("github" in servers, client != "copilot")
+                self.assertNotIn("cua-driver", self.servers(client, **{"cua-driver": {"agents": {client: False}}}))
+
+    def test_toggles_omit_servers_only_for_the_named_agents(self):
+        flags = {"pi": False, "claude": False, "opencode": True}
+        for client in self.templates:
+            with self.subTest(client=client):
+                servers = self.servers(client, exa={"agents": flags}, github={"agents": {"copilot": True}})
+                self.assertEqual("exa" in servers, client not in ("pi", "claude"))
+                self.assertIn("github", servers)
+                self.assertTrue(all("agents" not in server for server in servers.values()))
+
+    def test_invalid_toggles_fail_rendering(self):
+        for flags in ({"copliot": False}, {"pi": "false"}, False):
+            with self.subTest(flags=flags), self.assertRaisesRegex(AssertionError, "mcp.servers.exa.agents"):
+                self.servers("pi", exa={"agents": flags})
+
+
+@unittest.skipUnless(CHEZMOI, "chezmoi is required")
 class LlmTemplateTests(unittest.TestCase):
-    def test_composed_opencode_output_matches_the_pre_refactor_fixture(self):
+    def test_composed_opencode_output_matches_fixture(self):
         expected = json.loads((REPO_ROOT / "tests/fixtures/llm/opencode.json").read_text("utf-8"))
         actual = json.loads(render_template("dot_config/opencode/opencode.json.tmpl"))
         # Compare JSON types too (Python dict equality treats true and 1 as equal).
@@ -98,6 +145,8 @@ class LlmTemplateTests(unittest.TestCase):
                 "dot_codex/config.toml.tmpl", "dot_pi/agent/models.json.tmpl",
                 "dot_pi/agent/settings.json.tmpl", "dot_pi/workflows/model-tiers.json.tmpl",
                 "dot_config/opencode/opencode.json.tmpl", "dot_config/llm/credentials.ps1",
+                "dot_config/claude-code-chezmoi/plugins/user-mcps/dot_mcp.json.tmpl",
+                "dot_pi/agent/readonly_mcp.json.tmpl", "dot_copilot/mcp-config.json.tmpl",
                 "readonly_Documents/PowerShell/Microsoft.PowerShell_profile.ps1.tmpl",
                 ".chezmoiscripts/run_before_llm-credentials.ps1.tmpl",
                 ".chezmoiscripts/run_onchange_windows-env.ps1.tmpl",

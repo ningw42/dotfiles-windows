@@ -20,6 +20,11 @@
       "type": "remote",
       "url": "https://mcp.context7.com/mcp"
     },
+    "cua-driver": {
+      "command": ["cua-driver", "mcp"],
+      "enabled": true,
+      "type": "local"
+    },
     "exa": {
       "enabled": true,
       "type": "remote",

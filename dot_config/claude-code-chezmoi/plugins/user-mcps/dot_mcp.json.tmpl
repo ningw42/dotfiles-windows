@@ -1,0 +1,2 @@
+{{- $servers := includeTemplate "llm/mcp-servers" (dict "servers" .mcp.servers "target" "claude") | mustFromJson -}}
+{{- dict "mcpServers" $servers | mustToPrettyJson }}

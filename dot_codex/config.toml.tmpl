@@ -67,19 +67,8 @@ trusted_hash = "sha256:{{ $normalized | mustToRawJson | sha256sum }}"
 {{- end }}
 {{- end }}
 
-[mcp_servers.brave-search]
-url = "https://brave-search-mcp.ningw.net/mcp"
-
-[mcp_servers.context7]
-url = "https://mcp.context7.com/mcp"
-env_http_headers = { CONTEXT7_API_KEY = "CONTEXT7_API_KEY" }
-
-[mcp_servers.exa]
-url = "https://mcp.exa.ai/mcp"
-
-[mcp_servers.github]
-url = "https://api.githubcopilot.com/mcp/"
-bearer_token_env_var = "GITHUB_PERSONAL_ACCESS_TOKEN"
+{{ $servers := includeTemplate "llm/mcp-servers" (dict "servers" .mcp.servers "target" "codex") | mustFromJson -}}
+{{ dict "mcp_servers" $servers | toToml }}
 
 [marketplaces.openai-bundled]
 last_updated = "2026-05-09T00:53:03Z"

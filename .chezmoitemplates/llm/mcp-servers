@@ -1,0 +1,48 @@
+{{- /* Return only the named servers for this client, without registry metadata. */ -}}
+{{- $clients := list "claude" "codex" "copilot" "opencode" "pi" -}}
+{{- $target := .target -}}
+{{- if not (has $target $clients) }}{{ fail (printf "Unknown MCP client %q" $target) }}{{ end -}}
+{{- $result := dict -}}
+{{- range $name, $server := .servers -}}
+  {{- if and (hasKey $server "agents") (not (kindIs "map" $server.agents)) -}}
+    {{- fail (printf "mcp.servers.%s.agents: expected a table of client toggles" $name) -}}
+  {{- end -}}
+  {{- $agents := get $server "agents" | default dict -}}
+  {{- range $agent, $enabled := $agents -}}
+    {{- if not (and (has $agent $clients) (kindIs "bool" $enabled)) -}}
+      {{- fail (printf "mcp.servers.%s.agents.%s: expected a known client and a boolean" $name $agent) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $agents $target) (not (get $agents $target)) }}{{ continue }}{{ end -}}
+
+  {{- $local := hasKey $server "command" -}}
+  {{- if eq $local (hasKey $server "url") }}{{ fail (printf "mcp.servers.%s: set either command or url" $name) }}{{ end -}}
+  {{- $entry := omit $server "agents" -}}
+  {{- if eq $target "opencode" -}}
+    {{- $_ := set $entry "type" (ternary "local" "remote" $local) -}}
+    {{- $_ := set $entry "enabled" true -}}
+    {{- if $local -}}
+      {{- $_ := set $entry "command" (prepend (get $server "args" | default (list)) $server.command) -}}
+      {{- $_ := unset $entry "args" -}}
+    {{- end -}}
+  {{- else if eq $target "claude" "copilot" -}}
+    {{- $stdio := ternary "local" "stdio" (eq $target "copilot") -}}
+    {{- $_ := set $entry "type" (ternary $stdio "http" $local) -}}
+  {{- end -}}
+
+  {{- /* Codex reads env names directly; JSON clients expect literal placeholders. */ -}}
+  {{- if and (not $local) (ne $target "codex") -}}
+    {{- $entry = omit $entry "env_http_headers" "bearer_token_env_var" -}}
+    {{- $ref := ternary "{env:%s}" "${%s}" (eq $target "opencode") -}}
+    {{- $headers := dict -}}
+    {{- range $header, $env := get $server "env_http_headers" | default dict -}}
+      {{- $_ := set $headers $header (printf $ref $env) -}}
+    {{- end -}}
+    {{- with get $server "bearer_token_env_var" -}}
+      {{- $_ := set $headers "Authorization" (printf "Bearer %s" (printf $ref .)) -}}
+    {{- end -}}
+    {{- if $headers }}{{ $_ := set $entry "headers" $headers }}{{ end -}}
+  {{- end -}}
+  {{- $_ := set $result $name $entry -}}
+{{- end -}}
+{{- $result | mustToJson -}}

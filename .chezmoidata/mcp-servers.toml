@@ -1,0 +1,22 @@
+# Servers default to on for claude, codex, copilot, opencode and pi.
+# Set agents = { pi = false, claude = false } on a server to omit it there.
+# HTTP auth fields name environment variables, never their values.
+
+[mcp.servers.brave-search]
+url = "https://brave-search-mcp.ningw.net/mcp"
+
+[mcp.servers.context7]
+url = "https://mcp.context7.com/mcp"
+env_http_headers = { CONTEXT7_API_KEY = "CONTEXT7_API_KEY" }
+
+[mcp.servers.cua-driver]
+command = "cua-driver"
+args = ["mcp"]
+
+[mcp.servers.exa]
+url = "https://mcp.exa.ai/mcp"
+
+[mcp.servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+bearer_token_env_var = "GITHUB_PERSONAL_ACCESS_TOKEN"
+agents = { copilot = false }

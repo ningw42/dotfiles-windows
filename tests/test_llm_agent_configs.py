@@ -274,13 +274,14 @@ class PiRuntimeConfigTests(unittest.TestCase):
         self.assertIn("(`Agent`, `TaskExecute`), omit `max_turns`", context)
         self.assertIn("non-binding ceiling (e.g. `1000000`)", context)
 
+    @unittest.skipUnless(CHEZMOI, "chezmoi is required for real template rendering")
     def test_pi_builtin_mcp_replaces_the_retired_adapter(self):
         # Built-in MCP reads the shared server configuration; the retired
         # adapter must not introduce a second owner.
         self.assertFalse((REPO_ROOT / "dot_config/mcp/readonly_mcp.json").exists())
 
         servers = load_json("dot_pi/agent/readonly_mcp.json")["mcpServers"]
-        self.assertEqual(set(servers), {"brave-search", "context7", "exa", "github"})
+        self.assertEqual(set(servers), {"brave-search", "context7", "cua-driver", "exa", "github"})
         self.assertEqual(
             servers["github"]["headers"],
             {"Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"},
