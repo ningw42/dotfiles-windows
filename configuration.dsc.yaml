@@ -73,17 +73,31 @@ properties:
       dependsOn:
         - ScoopCoreTools
       directives:
-        description: Add Scoop personal bucket
+        description: Add or refresh the personal Scoop bucket
         allowPrerelease: true
       settings:
         TestScript: |
-          $buckets = & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket list 2>&1 | Out-String
-          $buckets -match 'personal'
+          $bucket = "$env:USERPROFILE\scoop\buckets\personal"
+          if (-not (Test-Path -LiteralPath "$bucket\.git")) { return $false }
+          $git = "$env:USERPROFILE\scoop\shims\git.exe"
+          $origin = & $git -C $bucket config --get remote.origin.url
+          if ($origin -notmatch '^(https://github\.com/|git@github\.com:)ningw42/scoop-bucket(\.git)?/?$') {
+            throw "The personal Scoop bucket does not point to ningw42/scoop-bucket."
+          }
+          # Check for new manifests without modifying the checkout. Use local state offline.
+          try { $remote = & $git -C $bucket ls-remote origin HEAD 2>$null } catch { return $true }
+          if ($LASTEXITCODE -ne 0 -or -not $remote) { return $true }
+          (& $git -C $bucket rev-parse HEAD) -eq ($remote -split '\s+')[0]
         SetScript: |
-          & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket add personal https://github.com/ningw42/scoop-bucket
+          $scoop = "$env:USERPROFILE\scoop\shims\scoop.cmd"
+          if (Test-Path -LiteralPath "$env:USERPROFILE\scoop\buckets\personal\.git") {
+            & $scoop update
+          } else {
+            & $scoop bucket add personal https://github.com/ningw42/scoop-bucket
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to provision the personal Scoop bucket (exit $LASTEXITCODE)." }
         GetScript: |
-          $buckets = & "$env:USERPROFILE\scoop\shims\scoop.cmd" bucket list 2>&1 | Out-String
-          @{ Result = if ($buckets -match 'personal') { 'Installed' } else { 'NotInstalled' } }
+          @{ Result = if (Test-Path -LiteralPath "$env:USERPROFILE\scoop\buckets\personal\.git") { 'Installed' } else { 'NotInstalled' } }
 
     # ============================================================
     # Scoop CLI Tools
@@ -574,6 +588,61 @@ properties:
         GetScript: |
           @{ Result = if (Test-Path "$env:USERPROFILE\scoop\apps\zellij\current") { 'Installed' } else { 'NotInstalled' } }
 
+    # The personal bucket owns both font installers, including Iosevkata's symbols.
+    # Wait for Yazi's 7zip dependency before extracting Sarasa's .7z archive.
+    - resource: PSDscResources/Script
+      id: ScoopFonts
+      dependsOn:
+        - ScoopBucketPersonal
+        - ScoopYaziDeps
+      directives:
+        description: Install or update Iosevkata and Sarasa Fixed SC via Scoop
+        allowPrerelease: true
+        securityContext: current
+      settings:
+        TestScript: |
+          $root = "$env:USERPROFILE\scoop"
+          foreach ($name in 'iosevkata', 'sarasa-fixed-sc') {
+            $current = "$root\apps\$name\current"
+            $target = "$root\buckets\personal\bucket\$name.json"
+            if (-not (Test-Path -LiteralPath "$current\scoop-install.json" -PathType Leaf) -or
+                -not (Test-Path -LiteralPath "$current\scoop-manifest.json" -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $target -PathType Leaf)) { return $false }
+            $source = Get-Content -LiteralPath "$current\scoop-install.json" -Raw | ConvertFrom-Json
+            $installed = Get-Content -LiteralPath "$current\scoop-manifest.json" -Raw | ConvertFrom-Json
+            $available = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+            if ($source.bucket -ne 'personal' -or $installed.version -ne $available.version) { return $false }
+          }
+          $true
+        SetScript: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:USERPROFILE\scoop"
+          $scoop = "$root\shims\scoop.cmd"
+          foreach ($name in 'iosevkata', 'sarasa-fixed-sc') {
+            $current = "$root\apps\$name\current"
+            $available = Get-Content -LiteralPath "$root\buckets\personal\bucket\$name.json" -Raw | ConvertFrom-Json
+            if (Test-Path -LiteralPath "$current\scoop-install.json" -PathType Leaf) {
+              $source = Get-Content -LiteralPath "$current\scoop-install.json" -Raw | ConvertFrom-Json
+              if ($source.bucket -ne 'personal') { throw "Scoop package '$name' is not from the personal bucket." }
+              $installed = Get-Content -LiteralPath "$current\scoop-manifest.json" -Raw | ConvertFrom-Json
+              if ($installed.version -eq $available.version) { continue }
+              & $scoop update $name
+            } else {
+              & $scoop install "personal/$name"
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Scoop failed to provision personal/$name (exit $LASTEXITCODE)." }
+            $source = Get-Content -LiteralPath "$current\scoop-install.json" -Raw | ConvertFrom-Json
+            $installed = Get-Content -LiteralPath "$current\scoop-manifest.json" -Raw | ConvertFrom-Json
+            if ($source.bucket -ne 'personal' -or $installed.version -ne $available.version) {
+              throw "Scoop did not install personal/$name $($available.version)."
+            }
+          }
+        GetScript: |
+          $missing = 'iosevkata', 'sarasa-fixed-sc' | Where-Object {
+            -not (Test-Path -LiteralPath "$env:USERPROFILE\scoop\apps\$_\current\scoop-install.json" -PathType Leaf)
+          }
+          @{ Result = if ($missing) { 'NotInstalled' } else { 'Installed' } }
+
     # ============================================================
     # PowerShell Modules
     # ============================================================
@@ -787,308 +856,3 @@ properties:
         Name: sshd
         StartupType: Automatic
         State: Running
-
-    # ============================================================
-    # Fonts (per-user, no admin required)
-    # ============================================================
-
-    # Installs per-user font packs to %LOCALAPPDATA%\Microsoft\Windows\Fonts
-    # and registers them under HKCU. Each pack is a separate DSC resource so
-    # one failure (e.g. a transient GitHub outage) doesn't block the others.
-    # Tracks the latest GitHub release per pack via a .version marker file;
-    # re-downloads and replaces whenever upstream publishes a new tag.
-    #   - Iosevkata (vanilla)           -> ningw42/Iosevkata, .zip
-    #   - IosevkataSymbolsNerdFont      -> ningw42/Iosevkata, .zip
-    #   - SarasaFixedSC (TTF, hinted)   -> be5invis/Sarasa-Gothic, .7z
-    #
-    # In-use font handling: each existing font FILE is renamed to
-    # "<file>.legacy-<token>" before the new file is written under the canonical
-    # name. The font loader opens files with FILE_SHARE_DELETE (so an in-use file
-    # can be renamed/deleted) but not FILE_SHARE_WRITE (so it can't be overwritten
-    # in place), and a directory can't be renamed at all while files inside are
-    # open. Renaming each file aside frees its name for the new version and mirrors
-    # what the Windows "replace this font?" flow does. Registry values are repointed
-    # (-Force), entries whose target no longer exists are dropped, and legacy files
-    # (delete-pending while still mapped) are reaped best-effort — they disappear
-    # once the holding application (WezTerm, Windows Terminal, Zed, etc.) closes.
-
-    # Iosevkata + IosevkataSymbolsNerdFont ship from the same repo under the
-    # same release tag, so a single resource fetches the release once and
-    # installs both packs into their own dirs / .version markers.
-    - resource: PSDscResources/Script
-      id: InstallFontIosevkata
-      dependsOn:
-        - ScoopShellAndGitTools
-      directives:
-        description: "Install latest Iosevkata and IosevkataSymbolsNerdFont (per-user)"
-        allowPrerelease: true
-      settings:
-        TestScript: |
-          $base = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
-          $gh = "$env:USERPROFILE\scoop\shims\gh.exe"
-          $markers = @('Iosevkata', 'IosevkataSymbolsNerdFont') |
-            ForEach-Object { Join-Path $base "$_\.version" }
-          if ($markers | Where-Object { -not (Test-Path $_) }) { return $false }
-          try {
-            # Authenticated GitHub call via gh (5000/hr) instead of anonymous
-            # Invoke-RestMethod (60/hr/IP). The anonymous limit is easily exhausted
-            # by repeated test/apply runs; a 403 then falls into the catch below and
-            # silently reports "in state" even when the local marker is stale.
-            $latest = (& $gh api 'repos/ningw42/Iosevkata/releases/latest' --jq '.tag_name' 2>$null)
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($latest)) { throw 'gh api failed' }
-            $latest = $latest.Trim()
-            -not ($markers | Where-Object { (Get-Content $_ -Raw).Trim() -ne $latest })
-          } catch {
-            # gh not authenticated or GitHub unreachable: leave existing install
-            # alone rather than churn.
-            $true
-          }
-        SetScript: |
-          $ErrorActionPreference = 'Stop'
-          $Owner = 'ningw42'; $Repo = 'Iosevkata'
-          $gh = "$env:USERPROFILE\scoop\shims\gh.exe"
-          $packs = @(
-            @{ Name = 'Iosevkata';                AssetPattern = '^Iosevkata-v[0-9.]+\.zip$' }
-            @{ Name = 'IosevkataSymbolsNerdFont'; AssetPattern = '^IosevkataSymbolsNerdFont-v[0-9.]+\.zip$' }
-          )
-
-          $base = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
-          $regKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
-          New-Item -ItemType Directory -Path $base -Force | Out-Null
-          if (-not (Test-Path $regKey)) { New-Item -Path $regKey -Force | Out-Null }
-
-          # Single release fetch shared across both packs, authenticated via gh
-          # (5000/hr) to avoid the 60/hr/IP anonymous API limit.
-          $json = & $gh api "repos/$Owner/$Repo/releases/latest" 2>$null | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "gh api failed for $Owner/$Repo" }
-          $release = $json | ConvertFrom-Json
-          $latest  = $release.tag_name
-          $cacheRefreshNeeded = $false
-
-          foreach ($p in $packs) {
-            $Name    = $p.Name
-            $packDir = Join-Path $base $Name
-            $marker  = Join-Path $packDir '.version'
-            if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $latest)) { continue }
-
-            $asset = $release.assets | Where-Object { $_.name -match $p.AssetPattern } | Select-Object -First 1
-            if (-not $asset) { throw "No asset matching $($p.AssetPattern) in $Owner/$Repo $latest" }
-
-            # Download + extract first, so we don't disturb the existing install on failure.
-            $tmp = Join-Path $env:TEMP "fontdl-$Name-$(Get-Random)"
-            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-            try {
-              $archive = Join-Path $tmp $asset.name
-              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing
-
-              $extractDir = Join-Path $tmp 'extract'
-              New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-              Expand-Archive -Path $archive -DestinationPath $extractDir -Force
-
-              # Replace per-FILE, not per-directory. The font loader opens files with
-              # FILE_SHARE_DELETE (so an in-use file can be renamed/deleted) but not
-              # FILE_SHARE_WRITE (so it can't be overwritten in place), and a directory
-              # can't be renamed at all while files inside are open. So rename each
-              # existing font file aside, drop the new file in under the canonical name,
-              # and re-register it -- this is what the Windows "replace this font?" flow
-              # does, and it works while the font is loaded by a running app.
-              New-Item -ItemType Directory -Path $packDir -Force | Out-Null
-              $tok = "$(Get-Date -Format 'yyyyMMddHHmmss')-$(Get-Random)"
-              Get-ChildItem -Path $packDir -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension.ToLower() -in '.ttf','.otf','.ttc' } |
-                ForEach-Object { Rename-Item -LiteralPath $_.FullName -NewName "$($_.Name).legacy-$tok" }
-
-              $fontFiles = Get-ChildItem -Path $extractDir -Recurse -Include *.ttf,*.otf,*.ttc
-              foreach ($f in $fontFiles) {
-                $dest = Join-Path $packDir $f.Name
-                Copy-Item -Path $f.FullName -Destination $dest -Force
-                $kind = if ($f.Extension.ToLower() -eq '.otf') { 'OpenType' } else { 'TrueType' }
-                $regName = "$([System.IO.Path]::GetFileNameWithoutExtension($f.Name)) ($kind)"
-                New-ItemProperty -Path $regKey -Name $regName -Value $dest -PropertyType String -Force | Out-Null
-              }
-
-              Set-Content -Path $marker -Value $latest -NoNewline
-              $cacheRefreshNeeded = $true
-
-              # Drop registry entries whose target file no longer exists (a style dropped
-              # upstream, or a renamed-aside legacy file we never registered).
-              $regVals = Get-ItemProperty -Path $regKey
-              foreach ($prop in $regVals.PSObject.Properties) {
-                if ($prop.Name -in 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider') { continue }
-                if ($prop.Value -like "$packDir\*" -and -not (Test-Path -LiteralPath $prop.Value)) {
-                  Remove-ItemProperty -Path $regKey -Name $prop.Name -ErrorAction SilentlyContinue
-                }
-              }
-
-              # Reap renamed font files. Files still mapped by a running app are
-              # delete-pending (FILE_SHARE_DELETE) and vanish on close.
-              Get-ChildItem -Path $packDir -File -Filter '*.legacy-*' -ErrorAction SilentlyContinue |
-                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-            } finally {
-              Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          # A per-user font file was replaced in place. DirectWrite apps (Windows Terminal,
-          # WezTerm, VS Code, browsers) serve fonts from the Windows Font Cache Service's
-          # shared, cross-process system collection -- NOT the GDI font table -- and ignore
-          # AddFontResource/WM_FONTCHANGE, so the cache keeps a dangling path+last-write-time
-          # reference (DirectWrite returns DWRITE_E_FILENOTFOUND) until the service is
-          # restarted; otherwise an updated font needs a full reboot before Windows Terminal
-          # can use it. The restart needs admin, but this install is deliberately per-user (no
-          # elevation), so we don't restart here -- drop a sentinel that the elevated
-          # RestartFontCacheForFonts resource consumes after the installs finish.
-          if ($cacheRefreshNeeded) {
-            New-Item -ItemType File -Path (Join-Path $base '.cache-refresh-needed') -Force | Out-Null
-          }
-        GetScript: |
-          $base = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
-          $missing = @('Iosevkata', 'IosevkataSymbolsNerdFont') |
-            Where-Object { -not (Test-Path (Join-Path $base "$_\.version")) }
-          @{ Result = if ($missing.Count -eq 0) { 'Installed' } else { 'NotInstalled' } }
-
-    # SarasaFixedSC ships as .7z; needs scoop's 7z.exe shim via ScoopYaziDeps.
-    - resource: PSDscResources/Script
-      id: InstallFontSarasaFixedSC
-      dependsOn:
-        - ScoopYaziDeps
-        - ScoopShellAndGitTools
-      directives:
-        description: "Install latest SarasaFixedSC (per-user)"
-        allowPrerelease: true
-      settings:
-        TestScript: |
-          $markerPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\SarasaFixedSC\.version'
-          $gh = "$env:USERPROFILE\scoop\shims\gh.exe"
-          if (-not (Test-Path $markerPath)) { return $false }
-          try {
-            # Authenticated via gh (5000/hr) instead of anonymous (60/hr/IP).
-            $latest = (& $gh api 'repos/be5invis/Sarasa-Gothic/releases/latest' --jq '.tag_name' 2>$null)
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($latest)) { throw 'gh api failed' }
-            (Get-Content $markerPath -Raw).Trim() -eq $latest.Trim()
-          } catch {
-            $true
-          }
-        SetScript: |
-          $ErrorActionPreference = 'Stop'
-          $Name = 'SarasaFixedSC'; $Owner = 'be5invis'; $Repo = 'Sarasa-Gothic'
-          $AssetPattern = '^SarasaFixedSC-TTF-[0-9.]+\.7z$'; $ArchiveType = '7z'
-
-          $base = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
-          $regKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
-          $sevenZip = "$env:USERPROFILE\scoop\shims\7z.exe"
-          $gh = "$env:USERPROFILE\scoop\shims\gh.exe"
-          New-Item -ItemType Directory -Path $base -Force | Out-Null
-          if (-not (Test-Path $regKey)) { New-Item -Path $regKey -Force | Out-Null }
-
-          $packDir = Join-Path $base $Name
-          $marker  = Join-Path $packDir '.version'
-
-          $json = & $gh api "repos/$Owner/$Repo/releases/latest" 2>$null | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "gh api failed for $Owner/$Repo" }
-          $release = $json | ConvertFrom-Json
-          $latest  = $release.tag_name
-          if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $latest)) { return }
-
-          $asset = $release.assets | Where-Object { $_.name -match $AssetPattern } | Select-Object -First 1
-          if (-not $asset) { throw "No asset matching $AssetPattern in $Owner/$Repo $latest" }
-
-          $tmp = Join-Path $env:TEMP "fontdl-$Name-$(Get-Random)"
-          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-          try {
-            $archive = Join-Path $tmp $asset.name
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing
-
-            $extractDir = Join-Path $tmp 'extract'
-            New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-            if ($ArchiveType -eq 'zip') {
-              Expand-Archive -Path $archive -DestinationPath $extractDir -Force
-            } else {
-              & $sevenZip x $archive "-o$extractDir" -y | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for $Name" }
-            }
-
-            # Replace per-FILE, not per-directory (see Iosevkata above): rename each
-            # existing font file aside, write the new file under the canonical name,
-            # re-register. Works while the font is loaded by a running app.
-            New-Item -ItemType Directory -Path $packDir -Force | Out-Null
-            $tok = "$(Get-Date -Format 'yyyyMMddHHmmss')-$(Get-Random)"
-            Get-ChildItem -Path $packDir -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Extension.ToLower() -in '.ttf','.otf','.ttc' } |
-              ForEach-Object { Rename-Item -LiteralPath $_.FullName -NewName "$($_.Name).legacy-$tok" }
-
-            $fontFiles = Get-ChildItem -Path $extractDir -Recurse -Include *.ttf,*.otf,*.ttc
-            foreach ($f in $fontFiles) {
-              $dest = Join-Path $packDir $f.Name
-              Copy-Item -Path $f.FullName -Destination $dest -Force
-              $kind = if ($f.Extension.ToLower() -eq '.otf') { 'OpenType' } else { 'TrueType' }
-              $regName = "$([System.IO.Path]::GetFileNameWithoutExtension($f.Name)) ($kind)"
-              New-ItemProperty -Path $regKey -Name $regName -Value $dest -PropertyType String -Force | Out-Null
-            }
-
-            Set-Content -Path $marker -Value $latest -NoNewline
-
-            # Drop registry entries whose target file no longer exists.
-            $regVals = Get-ItemProperty -Path $regKey
-            foreach ($prop in $regVals.PSObject.Properties) {
-              if ($prop.Name -in 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider') { continue }
-              if ($prop.Value -like "$packDir\*" -and -not (Test-Path -LiteralPath $prop.Value)) {
-                Remove-ItemProperty -Path $regKey -Name $prop.Name -ErrorAction SilentlyContinue
-              }
-            }
-
-            # Reap renamed font files; mapped files vanish when the app closes.
-            Get-ChildItem -Path $packDir -File -Filter '*.legacy-*' -ErrorAction SilentlyContinue |
-              ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-          } finally {
-            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
-          }
-
-          # Reaching here means the font was actually updated (the version-match check returns
-          # early above). A replaced per-user font file leaves the DirectWrite font cache with
-          # a dangling reference until FontCache is restarted (see InstallFontIosevkata for the
-          # full why). That restart needs admin and this install is per-user, so signal the
-          # elevated RestartFontCacheForFonts resource via a sentinel instead of restarting here.
-          New-Item -ItemType File -Path (Join-Path $base '.cache-refresh-needed') -Force | Out-Null
-        GetScript: |
-          $markerPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\SarasaFixedSC\.version'
-          @{ Result = if (Test-Path $markerPath) { 'Installed' } else { 'NotInstalled' } }
-
-    # Restarting the Windows Font Cache service is the one piece of font setup that needs
-    # admin, so it lives in its own resource marked `securityContext: elevated`. Under WinGet's
-    # mixed-elevation model (winget >= 1.9) only THIS unit runs elevated -- behind the single
-    # UAC prompt winget raises up front -- while the two installs above stay in user context
-    # and keep writing the logged-in user's HKCU + %LOCALAPPDATA% (not an admin's profile).
-    # Handshake: an install drops a '.cache-refresh-needed' sentinel ONLY when it actually
-    # replaces a font; this resource restarts FontCache and clears the sentinel, so an updated
-    # per-user font becomes usable without a reboot. No sentinel -> Test passes -> no restart,
-    # so a routine apply where the fonts are already current does no work here. The restart is
-    # best-effort: if it fails (e.g. winget couldn't elevate, or run via the PS module, which
-    # ignores securityContext) it warns and leaves the sentinel in place to retry next apply,
-    # degrading to the prior reboot-required behavior instead of failing the resource.
-    - resource: PSDscResources/Script
-      id: RestartFontCacheForFonts
-      dependsOn:
-        - InstallFontIosevkata
-        - InstallFontSarasaFixedSC
-      directives:
-        description: "Restart FontCache so DirectWrite apps see updated per-user fonts"
-        securityContext: elevated
-      settings:
-        TestScript: |
-          # In desired state (no restart needed) unless an install left a sentinel behind.
-          -not (Test-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\.cache-refresh-needed'))
-        SetScript: |
-          $sentinel = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\.cache-refresh-needed'
-          # AddFontResourceEx + WM_FONTCHANGE was verified NOT to refresh DirectWrite; a
-          # FontCache service restart is what rebuilds the shared system font collection.
-          # Clear the sentinel only on success so a failed (unelevated) run retries next apply.
-          try {
-            Restart-Service FontCache -Force -ErrorAction Stop
-            Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
-          } catch {
-            Write-Warning "FontCache restart failed ($($_.Exception.Message)); reboot, or run 'Restart-Service FontCache' elevated, for DirectWrite apps (Windows Terminal) to see the updated fonts. Sentinel left in place to retry on next apply."
-          }
-        GetScript: |
-          $sentinel = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\.cache-refresh-needed'
-          @{ Result = if (Test-Path $sentinel) { 'RestartPending' } else { 'UpToDate' } }

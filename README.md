@@ -13,16 +13,14 @@ PowerShell, terminal, editor, and coding-agent configuration to the Windows user
    ```
 
    The manifest installs chezmoi and uses Scoop's default `~/scoop` location.
-   Accept WinGet's elevation prompt for OpenSSH Server and the font-cache restart.
+   Accept WinGet's elevation prompt for OpenSSH Server.
    SSH starts at boot; its firewall rule allows TCP 22 only from the local subnet
    on networks marked **Private** or **Public**. To let SSH sessions use Scoop’s
    `current` and `persist` junctions, the manifest removes OpenSSH’s
    [RedirectionGuard](https://www.microsoft.com/en-us/msrc/blog/2025/06/redirectionguard-mitigating-unsafe-junction-traversal-in-windows)
    opt-in for `sshd.exe` only. This lets the privileged SSH service follow
    user-created junctions. Apply from a local console: changing the policy
-   restarts a running `sshd`. New font installs need GitHub CLI
-   authentication: if they fail at `gh api`, open a new terminal,
-   run `gh auth login`, and rerun the configuration from the same folder.
+   restarts a running `sshd`.
 
 2. **Initialize the dotfiles.** Open a fresh PowerShell 7 session so the new tools
    are on `PATH`. Clone the source without applying it:

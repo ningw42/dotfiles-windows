@@ -501,9 +501,8 @@ config.window_content_alignment = {
 -- `wezterm ls-fonts` (no args) names the face per slot and warns when a font_rule
 -- missed; that warning is the only signal, since the fallback is silent at runtime.
 --
--- This is the same per-user directory configuration.dsc.yaml installs into, so it
--- also covers Sarasa and the symbols font. Recursive, which matters: Sarasa lands in
--- a SarasaFixedSC/ subdirectory.
+-- WezTerm scans this directory recursively, including the per-family subdirectories
+-- where the personal Scoop bucket installs Sarasa and the symbols font.
 config.font_dirs = { '{{ .chezmoi.homeDir | replace "\\" "/" }}/AppData/Local/Microsoft/Windows/Fonts' }
 config.font = font_regular
 -- Pin every intensity/italic slot by hand rather than piling the four Berkeley faces
