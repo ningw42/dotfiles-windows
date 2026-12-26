@@ -36,9 +36,12 @@ gui:
 # Config relating to git
 git:
   overrideGpg: true
-  branchLogCmd: "git log --graph --color=always --abbrev-commit --decorate --date='format:%Y-%m-%d %H:%M:%S %z' --pretty=medium {{ `{{branchName}}` }} --"
-  allBranchesLogCmds:
-    - "git log --graph --all --color=always --abbrev-commit --decorate --date='format:%Y-%m-%d %H:%M:%S %z' --pretty=medium"
+  branchLogs:
+    - customLogCommand: "git log --graph --color=always --abbrev-commit --decorate --date='format:%Y-%m-%d %H:%M:%S %z' --pretty=medium {{ `{{branchName}}` }} --"
+    - {}
+  allBranchesLogs:
+    - customLogCommand: "git log --graph --all --color=always --abbrev-commit --decorate --date='format:%Y-%m-%d %H:%M:%S %z' --pretty=medium"
+    - {}
   # See https://github.com/jesseduffield/lazygit/blob/master/docs/Custom_DiffRenderers.md
   diffRenderers:
     - command: '"{{ .chezmoi.homeDir | replace "\\" "/" }}/AppData/Local/lazygit/diff.bat" {{ `{{width}}` }}'
