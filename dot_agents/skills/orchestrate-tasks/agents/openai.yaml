@@ -1,0 +1,6 @@
+interface:
+  display_name: "Orchestrate Tasks"
+  short_description: "Coordinate implementation, review, squash merge, and cleanup"
+  default_prompt: "Use $orchestrate-tasks to take these tasks through implementation, independent review, squash merge, and cleanup."
+policy:
+  allow_implicit_invocation: false
