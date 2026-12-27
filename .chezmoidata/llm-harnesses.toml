@@ -20,8 +20,10 @@ medium = { endpoint = "magpie.responses", model = "gpt-6.2-sol", effort = "max" 
 small = { endpoint = "magpie.responses", model = "gpt-5.6-sol", effort = "max" }
 
 [llm.harnesses.pi.agent_models]
-Explore = { endpoint = "magpie.responses", model = "gpt-5.6-sol" }
-Plan = { endpoint = "magpie.responses", model = "gpt-6.3-astra" }
+# Optional pins for Explore, Plan, or general-purpose. Omit an agent to let
+# the caller choose its model or inherit the parent's model.
+# Explore = { endpoint = "magpie.responses", model = "gpt-5.6-sol" }
+# Plan = { endpoint = "magpie.responses", model = "gpt-6.3-astra" }
 
 [[llm.harnesses.pi.bindings]]
 endpoint = "magpie.responses"

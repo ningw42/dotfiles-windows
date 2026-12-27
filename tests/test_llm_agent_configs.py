@@ -40,7 +40,7 @@ def load_opencode_config():
 def load_pi_builtin_agent_routes():
     generator = render_template(".chezmoiscripts/run_after_pi-subagents-agents.ps1.tmpl")
     return dict(re.findall(
-        r"(?m)^    (Explore|Plan) = @\{\n\s*model = '([^']+)'$", generator
+        r"(?m)^    '?([\w-]+)'? = @\{\n\s*model = '([^']+)'$", generator
     ))
 
 
@@ -421,18 +421,8 @@ class AgentDefaultTests(unittest.TestCase):
                 link = REPO_ROOT / "dot_claude/skills" / f"symlink_{name}"
                 self.assertEqual(link.read_text(encoding="utf-8").strip(), f"../../.agents/skills/{name}")
 
-    def test_pi_builtin_agent_routes_match_nixfiles(self):
-        generator = (
-            REPO_ROOT / ".chezmoiscripts/run_after_pi-subagents-agents.ps1.tmpl"
-        ).read_text(encoding="utf-8")
-        self.assertEqual(load_pi_builtin_agent_routes(), {
-            "Explore": "magpie-responses/gpt-5.6-sol",
-            "Plan": "magpie-responses/gpt-6.3-astra",
-        })
-        self.assertRegex(
-            generator,
-            r"(?m)^    'general-purpose' = @\{\n(?:\s*#[^\n]*\n)*\s*model = \$null$",
-        )
+    def test_pi_builtin_agents_have_no_model_pins(self):
+        self.assertEqual(load_pi_builtin_agent_routes(), {})
 
     def test_pi_workflow_tiers_match_nixfiles(self):
         self.assertEqual(load_json("dot_pi/workflows/model-tiers.json"), {

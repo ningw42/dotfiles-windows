@@ -78,9 +78,7 @@ class RendererTests(unittest.TestCase):
             "big": "magpie-responses/gpt-6.3-astra:max", "medium": "magpie-responses/gpt-6.2-sol:max",
             "small": "magpie-responses/gpt-5.6-sol:max",
         }})
-        self.assertEqual(self.render("pi-agent-models"), {
-            "Explore": "magpie-responses/gpt-5.6-sol", "Plan": "magpie-responses/gpt-6.3-astra",
-        })
+        self.assertEqual(self.render("pi-agent-models"), {})
 
     def test_codex_auth_and_current_identity(self):
         self.assertEqual(self.render("codex"), {
@@ -132,7 +130,9 @@ class RendererTests(unittest.TestCase):
         self.assertNotIn("deepseek", self.render("credentials")["providers"])
 
     def test_runtime_identity_and_aliases_follow_all_pi_routes(self):
-        binding = self.data["harnesses"]["pi"]["bindings"][0]
+        pi = self.data["harnesses"]["pi"]
+        pi["agent_models"]["Explore"] = {"endpoint": "magpie.responses", "model": "gpt-5.6-sol"}
+        binding = pi["bindings"][0]
         binding["runtime_id"] = "alternate"
         binding["wire_ids"] = {"gpt-6.3-astra": "group/astra", "gpt-5.6-sol": "group/sol"}
         settings = self.render("pi-settings")
@@ -140,7 +140,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(settings["defaultModel"], "group/astra")
         self.assertIn("alternate/group/astra:xhigh", settings["enabledModels"])
         self.assertEqual(self.render("pi-tiers")["tiers"]["big"], "alternate/group/astra:max")
-        self.assertEqual(self.render("pi-agent-models")["Explore"], "alternate/group/sol")
+        self.assertEqual(self.render("pi-agent-models"), {"Explore": "alternate/group/sol"})
         self.assertIn("group/astra", [m["id"] for m in self.render("pi-models")["providers"]["alternate"]["models"]])
         self.assertEqual(self.render("opencode")["model"], "magpie-responses/gpt-6.3-astra")
 
@@ -247,7 +247,8 @@ class RendererTests(unittest.TestCase):
             (("harnesses", "pi", "bindings", 0), sentinel, True),
             (("harnesses", "pi", "default"), sentinel, True),
             (("harnesses", "pi", "workflow_tiers", "big"), sentinel, True),
-            (("harnesses", "pi", "agent_models", "Plan"), sentinel, True),
+            (("harnesses", "pi", "agent_models"), sentinel,
+             {"endpoint": "magpie.responses", "model": "gpt-6.3-astra"}),
         ]
         for path, key, value in cases:
             with self.subTest(path=path):
@@ -309,7 +310,9 @@ class RendererTests(unittest.TestCase):
             (("harnesses", "pi", "default", "model"), "claude-opus-5-5"),
             (("harnesses", "pi", "default", "effort"), "none"),
             (("harnesses", "pi", "workflow_tiers", "big", "effort"), "ultra"),
-            (("harnesses", "pi", "agent_models", "Explore", "model"), "missing"),
+            (("harnesses", "pi", "agent_models", "Explore"), {"endpoint": "magpie.responses", "model": "missing"}),
+            (("harnesses", "pi", "agent_models", "Plan"),
+             {"endpoint": "magpie.responses", "model": "gpt-6.3-astra", "effort": "high"}),
         ]
         for path, value in cases:
             with self.subTest(path=path, value=value):
@@ -374,17 +377,16 @@ class RendererTests(unittest.TestCase):
                 self.data["providers"]["deepseek"]["credential"][key] = value
                 with self.assertRaisesRegex(renderer.ConfigError, "ownership"):
                     self.render("credentials")
-        for field, key in (("agent_models", "Plan"), ("workflow_tiers", "small")):
-            for change in ("missing", "extra"):
-                with self.subTest(field=field, change=change):
-                    self.data = copy.deepcopy(self.original)
-                    routes = self.data["harnesses"]["pi"][field]
-                    if change == "missing":
-                        del routes[key]
-                    else:
-                        routes["unexpected"] = copy.deepcopy(routes[key])
-                    with self.assertRaises(renderer.ConfigError):
-                        self.render("credentials")
+        for change in ("missing", "extra"):
+            with self.subTest(change=change):
+                self.data = copy.deepcopy(self.original)
+                tiers = self.data["harnesses"]["pi"]["workflow_tiers"]
+                if change == "missing":
+                    del tiers["small"]
+                else:
+                    tiers["unexpected"] = copy.deepcopy(tiers["small"])
+                with self.assertRaises(renderer.ConfigError):
+                    self.render("credentials")
 
     def test_invalid_target_and_paths(self):
         for target in ("unknown", None, []):

@@ -25,18 +25,18 @@ if (-not (Test-Path -LiteralPath $node -PathType Leaf)) {
 # Omitted fields inherit upstream; overrides replace (including lists), and
 # $null removes a field. Keys stay canonical type IDs; displayName is cosmetic.
 # Frontmatter pins outrank Agent tool parameters, including foreground requests.
+# Clear upstream model pins unless explicitly configured in pi.agent_models.
 $builtinAgentOverrides = [ordered]@{
     Explore = @{
-        model = '{{ $models.Explore | replace "'" "''" }}'
+        model = {{ with get $models "Explore" }}'{{ . | replace "'" "''" }}'{{ else }}$null{{ end }}
         runInBackground = $true
     }
     Plan = @{
-        model = '{{ $models.Plan | replace "'" "''" }}'
+        model = {{ with get $models "Plan" }}'{{ . | replace "'" "''" }}'{{ else }}$null{{ end }}
         runInBackground = $true
     }
     'general-purpose' = @{
-        # Allow caller model selection or parent inheritance.
-        model = $null
+        model = {{ with get $models "general-purpose" }}'{{ . | replace "'" "''" }}'{{ else }}$null{{ end }}
         runInBackground = $true
     }
 }

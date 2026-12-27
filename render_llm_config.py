@@ -264,11 +264,12 @@ def _validate(data: object) -> dict[str, list[dict]]:
         if name == "codex":
             _integer(harness["stream_idle_timeout_ms"], "codex.stream_idle_timeout_ms")
         if name == "pi":
-            for field, keys in (("workflow_tiers", {"big", "medium", "small"}),
-                                ("agent_models", {"Explore", "Plan"})):
-                _object(harness[field], keys, set(), "pi routes")
-                for route in harness[field].values():
-                    _route(route, bindings, data["models"], effort=field == "workflow_tiers")
+            _object(harness["workflow_tiers"], {"big", "medium", "small"}, set(), "pi.workflow_tiers")
+            _object(harness["agent_models"], set(), {"Explore", "Plan", "general-purpose"}, "pi.agent_models")
+            for route in harness["workflow_tiers"].values():
+                _route(route, bindings, data["models"], effort=True)
+            for route in harness["agent_models"].values():
+                _route(route, bindings, data["models"], effort=False)
         resolved[name] = bindings
     return resolved
 
