@@ -65,7 +65,7 @@ class MoshiHooksTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.stage, self.home = self.root / 'scratch', self.root / 'home'
-        self.exe = self.root / 'Programs' / 'Moshi Hook' / 'bin' / 'moshi-hook.exe'
+        self.exe = self.home / 'scoop/apps/moshi-hook/current/moshi-hook.exe'
         # The publisher accepts the template renderer's already-expanded maps.
         self.declarations = {agent: {'Stop': [{'hooks': [{'type': 'command', 'command': f'{agent}-fixture'}]}]}
                              for agent in ('claude', 'codex')}
@@ -176,9 +176,7 @@ class MoshiHooksTests(unittest.TestCase):
         except OSError as error:
             self.skipTest(f'directory symlink not available: {error}')
         self.home.mkdir(exist_ok=True)
-        local_app = self.root / 'localappdata'
-        moshi_exe = local_app / 'Programs/Moshi Hook/bin/moshi-hook.exe'
-        put(moshi_exe, 'moshi')
+        put(self.exe, 'moshi')
         hc_exe = self.home / 'scoop/apps/herdr-core/current/herdr-core.exe'
         put(hc_exe, 'herdr-core')
 
@@ -208,7 +206,6 @@ class MoshiHooksTests(unittest.TestCase):
             return skills_publisher.publish(
                 self.home,
                 ROOT / '.chezmoidata/agent-skills.toml',
-                env={'LOCALAPPDATA': str(local_app)},
                 runner=CoexistenceRunner(),
             )
 
@@ -239,7 +236,7 @@ class MoshiHooksTests(unittest.TestCase):
         self.assertEqual(set(hook_receipt['files']), set(HOOK_OUTPUTS))
 
         # Uninstalling Moshi retires its skill symlinks while leaving hooks intact.
-        moshi_exe.unlink()
+        self.exe.unlink()
         retired = publish_skills()
         self.assertEqual(retired.removed, ('moshi-visuals',))
         self.assertFalse((self.home / CLAUDE_SKILL).parent.exists())

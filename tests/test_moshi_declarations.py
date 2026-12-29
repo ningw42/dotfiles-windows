@@ -66,7 +66,7 @@ class MoshiDeclarationTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name) / "profile 雪 & ‘smart’ quotes"
         self.local = self.home / "redirected local data"
-        self.exe = self.local / "Programs/Moshi Hook/bin/moshi-hook.exe"
+        self.exe = self.home / "scoop/apps/moshi-hook/current/moshi-hook.exe"
         self.exe.parent.mkdir(parents=True)
 
     def render(self, path, **kwargs):
@@ -81,6 +81,10 @@ class MoshiDeclarationTests(unittest.TestCase):
 
     def test_only_a_native_file_enables_declarations(self):
         probe = '{{ includeTemplate "moshi/executable" . }}'
+        # An unrelated standalone install must not enable managed hooks.
+        unmanaged = self.local / "Programs/Moshi Hook/bin/moshi-hook.exe"
+        unmanaged.parent.mkdir(parents=True)
+        unmanaged.touch()
         self.exe.mkdir()
         self.assertEqual(self.render(None, text=probe), "")
         self.exe.rmdir()

@@ -72,10 +72,16 @@ using Windows DPAPI for the current user. After verifying that Codex and pi can
 retrieve their keys, remove any obsolete credential exports; setup leaves them untouched.
 
 [Moshi for Windows](https://getmoshi.app/docs/install-moshi-hook) is an unsigned
-preview. DSC installs it and registers it at sign-in; Moshi updates itself.
-Chezmoi manages the entire [Moshi settings file](dot_config/moshi/config.toml)
-and preconfigures [integrations](.chezmoiscripts/run_onchange_before_moshi-integrations.ps1.tmpl)
+preview. DSC installs [personal/moshi-hook](https://github.com/ningw42/scoop-bucket/blob/master/bucket/moshi-hook.json).
+Run the first apply from a non-elevated desktop session. Chezmoi disables
+self-updates in [Moshi's settings](dot_config/moshi/config.toml) before it
+[starts Moshi and registers it at sign-in](.chezmoiscripts/run_after_moshi-service.ps1.tmpl).
+It also configures [integrations](.chezmoiscripts/run_onchange_before_moshi-integrations.ps1.tmpl)
 for Claude Code, Codex, GitHub Copilot CLI, OpenCode, and pi, including inline
 visuals for Claude Code and Codex.
+
+Scoop skips running apps. To upgrade, run `moshi-hook service uninstall` to
+stop the daemon, then `scoop update moshi-hook` and `chezmoi apply` to refresh
+hooks and restore startup.
 
 For source-editing rules, external pin updates, and tests, see [AGENTS.md](AGENTS.md).

@@ -1,6 +1,6 @@
 # Chezmoi owns this whole file. Pairing credentials and runtime state belong to Moshi.
 [gateway]
-auto_update = "auto"
+auto_update = "off" # Scoop owns the executable.
 inline_visuals = true
 listen = "127.0.0.1:24543"
 allow_other_users = false

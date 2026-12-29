@@ -40,7 +40,7 @@ function Get-MoshiPairingEndpoint {
 
 try {
     $failure = 'Moshi Hook executable lookup failed.'
-    $moshi = Join-Path $env:LOCALAPPDATA 'Programs/Moshi Hook/bin/moshi-hook.exe'
+    $moshi = ConvertFrom-Utf8Base64 '{{ includeTemplate "moshi/executable" . | b64enc }}'
     if (-not [IO.File]::Exists($moshi)) {
         [Console]::WriteLine('Moshi Hook is not installed; pairing skipped. Run winget configure -f configuration.dsc.yaml, then re-run chezmoi apply.')
         return

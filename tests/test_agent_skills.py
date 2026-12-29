@@ -40,6 +40,7 @@ CHEZMOI = llm_test_support.CHEZMOI
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
+MOSHI_EXE = "scoop/apps/moshi-hook/current/moshi-hook.exe"
 STORE_REL = ".local/share/llm-agents/skill-store"
 SOURCES_REL = f"{STORE_REL}/sources"
 RECEIPT_REL = f"{STORE_REL}/.skill-publisher.json"
@@ -908,17 +909,12 @@ class BinaryStdoutPublicationTests(PublisherCase):
 
 
 class MoshiInstallPublicationTests(PublisherCase):
-    def make_moshi_env(self):
-        local_app = self.root / "LocalAppData ' 雪"
-        exe = write_bytes(
-            local_app / "Programs/Moshi Hook/bin/moshi-hook.exe",
-            b"fixture moshi binary\n",
-        )
-        return local_app, exe
+    def make_moshi(self):
+        return write_bytes(self.home / MOSHI_EXE, b"fixture moshi binary\n")
 
     def moshi_catalog(self, **overrides):
         decl = {
-            "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
+            "executable": MOSHI_EXE,
             "mode": "moshi-install",
             "required": False,
             "targets": ["claude", "codex"],
@@ -928,7 +924,7 @@ class MoshiInstallPublicationTests(PublisherCase):
 
     def test_moshi_install_publishes_per_client_variants_handles_divergence_and_retires(self):
         self.require_symlinks()
-        local_app, exe = self.make_moshi_env()
+        exe = self.make_moshi()
         shared_bytes = skill_bytes("moshi-visuals", description="Inline visuals", body="identical v1\n")
         payloads = {"claude": shared_bytes, "codex": shared_bytes}
 
@@ -942,10 +938,9 @@ class MoshiInstallPublicationTests(PublisherCase):
             write_bytes(stage / ".codex/skills/moshi-visuals/SKILL.md", payloads["codex"])
 
         runner = FakeRunner(moshi_handler=emit)
-        env = {"LOCALAPPDATA": str(local_app)}
         catalog = self.moshi_catalog()
 
-        report = self.publish(catalog, env=env, runner=runner)
+        report = self.publish(catalog, runner=runner)
         self.assertEqual(dict(report.sources), {"moshi-visuals": ("moshi-visuals",)})
         self.assertEqual(
             dict(report.targets),
@@ -966,7 +961,7 @@ class MoshiInstallPublicationTests(PublisherCase):
         claude_stat = os.lstat(claude_link)
         codex_stat = os.lstat(codex_link)
         payloads["codex"] = skill_bytes("moshi-visuals", description="Codex visuals", body="codex v2\n")
-        update_report = self.publish(catalog, env=env, runner=runner)
+        update_report = self.publish(catalog, runner=runner)
         self.assertEqual(
             update_report.actions,
             ("update source moshi-visuals", "write ownership receipt"),
@@ -978,7 +973,7 @@ class MoshiInstallPublicationTests(PublisherCase):
 
         # Uninstalling Moshi cleanly retires store and both symlinks.
         exe.unlink()
-        retired = self.publish(catalog, env=env, runner=FakeRunner())
+        retired = self.publish(catalog, runner=FakeRunner())
         self.assertEqual(retired.skipped, ("moshi-visuals",))
         self.assertEqual(retired.removed, ("moshi-visuals",))
         self.assertFalse(os.path.lexists(self.home / SOURCES_REL / "moshi-visuals"))
@@ -987,8 +982,7 @@ class MoshiInstallPublicationTests(PublisherCase):
 
     def test_moshi_install_rejects_skill_inventory_drift_symlinks_and_bad_frontmatter(self):
         self.require_symlinks()
-        local_app, _ = self.make_moshi_env()
-        env = {"LOCALAPPDATA": str(local_app)}
+        self.make_moshi()
         catalog = self.moshi_catalog()
         valid = skill_bytes("moshi-visuals", description="ok")
 
@@ -1055,12 +1049,12 @@ class MoshiInstallPublicationTests(PublisherCase):
         ):
             with self.subTest(case=label):
                 with self.assertRaisesRegex(publisher.PublicationError, pattern):
-                    self.publish(catalog, env=env, runner=FakeRunner(moshi_handler=handler))
+                    self.publish(catalog, runner=FakeRunner(moshi_handler=handler))
                 self.assertFalse((self.home / STORE_REL).exists())
 
     def test_moshi_scratch_stays_outside_home_even_when_temp_env_is_under_home(self):
         self.require_symlinks()
-        local_app, _ = self.make_moshi_env()
+        self.make_moshi()
         valid = skill_bytes("moshi-visuals", description="Inline visuals")
         observed_stages = []
 
@@ -1072,7 +1066,6 @@ class MoshiInstallPublicationTests(PublisherCase):
         in_home_temp = self.home / "AppData/Local/Temp"
         in_home_temp.mkdir(parents=True)
         env = {
-            "LOCALAPPDATA": str(local_app),
             "TEMP": str(in_home_temp),
             "TMP": str(in_home_temp),
             "TMPDIR": str(in_home_temp),
@@ -1088,7 +1081,6 @@ class MoshiInstallPublicationTests(PublisherCase):
 
         # When every configured scratch location falls inside home, fail cleanly before writing under home.
         blocked_env = {
-            "LOCALAPPDATA": str(local_app),
             "TEMP": str(in_home_temp),
             "TMP": str(in_home_temp),
             "TMPDIR": str(in_home_temp),
@@ -1115,12 +1107,7 @@ class MoshiInstallPublicationTests(PublisherCase):
         ]
         for overrides in bad_overrides:
             with self.subTest(overrides=overrides):
-                decl = {
-                    "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
-                    "mode": "moshi-install",
-                    "required": False,
-                    "targets": ["claude", "codex"],
-                }
+                decl = self.moshi_catalog()["binaries"]["moshi-visuals"]
                 for key, value in overrides.items():
                     if value is None:
                         decl.pop(key, None)
@@ -1887,7 +1874,7 @@ class RepositoryDeclarationTests(unittest.TestCase):
         self.assertEqual(
             binaries["moshi-visuals"],
             {
-                "executable": "{LOCALAPPDATA}/Programs/Moshi Hook/bin/moshi-hook.exe",
+                "executable": MOSHI_EXE,
                 "mode": "moshi-install",
                 "required": False,
                 "targets": ["claude", "codex"],
@@ -1917,7 +1904,6 @@ class RepositoryDeclarationTests(unittest.TestCase):
             root = Path(temporary)
             home = root / "home"
             user_home = root / "user-home"
-            local_app = root / "localappdata"
             home.mkdir()
             user_home.mkdir()
 
@@ -1973,7 +1959,6 @@ class RepositoryDeclarationTests(unittest.TestCase):
                 self.catalog_path,
                 reserved_names=expected_reserved,
                 user_home=user_home,
-                env={"LOCALAPPDATA": str(local_app)},
                 runner=runner,
             )
             matt_names = {Path(r).name for r in upstream["skills"]}
@@ -1988,13 +1973,12 @@ class RepositoryDeclarationTests(unittest.TestCase):
             self.assertFalse((home / ".agents/skills/rpi").exists())
 
             # Install Moshi -> links ONLY in claude and codex, never agents.
-            write_bytes(local_app / "Programs/Moshi Hook/bin/moshi-hook.exe", b"moshi\n")
+            write_bytes(user_home / MOSHI_EXE, b"moshi\n")
             report_with_moshi = publisher.publish(
                 home,
                 self.catalog_path,
                 reserved_names=expected_reserved,
                 user_home=user_home,
-                env={"LOCALAPPDATA": str(local_app)},
                 runner=runner,
             )
             self.assertEqual(report_with_moshi.skipped, ())

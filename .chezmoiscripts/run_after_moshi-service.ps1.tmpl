@@ -1,0 +1,21 @@
+{{- if and (eq .chezmoi.os "windows") (eq .chezmoi.destDir .chezmoi.homeDir) -}}
+{{- with $exe := includeTemplate "moshi/executable" . -}}
+# Start only after config.toml has disabled Moshi's own updater. The Windows
+# service command registers a per-user Run entry and launches a detached daemon.
+$ErrorActionPreference = 'Stop'
+$exe = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ $exe | b64enc }}'))
+function Test-MoshiLogon {
+    $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+    $expected = '"{0}" serve' -f $exe
+    $null -ne $run -and $expected.Equals($run.GetValue('MoshiHook')) -and $run.GetValueKind('MoshiHook') -eq 'String'
+}
+if (Test-MoshiLogon) { return }
+$identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run chezmoi apply from a non-elevated desktop session to start Moshi.'
+}
+& $exe service install | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Moshi service install failed (exit $LASTEXITCODE)." }
+if (-not (Test-MoshiLogon)) { throw "Moshi did not register logon startup for '$exe'." }
+{{ end -}}
+{{ end -}}

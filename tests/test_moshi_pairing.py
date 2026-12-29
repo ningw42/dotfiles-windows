@@ -102,13 +102,14 @@ class MoshiPairingTests(unittest.TestCase):
         self.cli_state.mkdir()
         self.home.mkdir()
         self.local = self.home / 'AppData/Local'
-        self.moshi = self.local / 'Programs/Moshi Hook/bin/moshi-hook.exe'
+        self.local.mkdir(parents=True)
+        self.moshi = self.home / 'scoop/apps/moshi-hook/current/moshi-hook.exe'
         self.moshi.parent.mkdir(parents=True)
         shutil.copyfile(self.exe, self.moshi)
         self.config = self.root / 'config.json'
         self.identity = self.root / 'identity.txt'
         self.config.write_text('{}', encoding='utf-8')
-        for name in (HOOK, PRIVATE_CHILD, EXTRACT, SETTINGS, '.chezmoiignore'):
+        for name in (HOOK, PRIVATE_CHILD, EXTRACT, '.chezmoitemplates/moshi/executable', SETTINGS, '.chezmoiignore'):
             dest = self.source / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)
@@ -187,7 +188,7 @@ class MoshiPairingTests(unittest.TestCase):
         self.put('status', (self.cli_state / 'paired').read_text())
         config = self.home / '.config/moshi/config.toml'
         config.parent.mkdir(parents=True)
-        config.write_text('[gateway]\nauto_update = "off"\ninline_visuals = false\nextra_key = 1\n')
+        config.write_text('[gateway]\nauto_update = "auto"\ninline_visuals = false\nextra_key = 1\n')
         state = self.local / 'Moshi'
         state.mkdir()
         for name in ('host.json', 'secrets.json', 'service.log'):
@@ -200,7 +201,7 @@ class MoshiPairingTests(unittest.TestCase):
         self.cm('apply', '--force')
         self.assertEqual(config.read_text('utf-8'), (ROOT / SETTINGS).read_text('utf-8'))
         gateway = tomllib.loads(config.read_text('utf-8'))['gateway']
-        self.assertEqual(gateway['auto_update'], 'auto')
+        self.assertEqual(gateway['auto_update'], 'off')
         self.assertIs(gateway['inline_visuals'], True)
         self.assertNotIn('extra_key', gateway)
         self.assertNotIn('config.toml', self.cm('diff', str(config)).stdout)
