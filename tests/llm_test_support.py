@@ -13,6 +13,17 @@ CHEZMOI = shutil.which("chezmoi")
 POWERSHELL = shutil.which("pwsh")
 
 
+def write_age_fixture(path, generated):
+    """Save a disposable chezmoi age-keygen identity and return its public recipient."""
+    # Unlike standalone age-keygen, chezmoi 2.75 has no -y flag.
+    prefix = "# public key: "
+    for line in generated.splitlines():
+        if line.startswith(prefix):
+            path.write_text(generated, encoding="utf-8")
+            return line.removeprefix(prefix)
+    raise AssertionError("chezmoi age-keygen omitted the fixture recipient")
+
+
 def prepare_source(source):
     """Copy only public rendering dependencies; the age store is deliberately absent."""
     shutil.copytree(REPO_ROOT / ".chezmoidata", source / ".chezmoidata", dirs_exist_ok=True)

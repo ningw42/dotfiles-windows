@@ -14,6 +14,8 @@ import time
 import unittest
 from pathlib import Path
 
+from llm_test_support import write_age_fixture
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "dot_config/llm/credentials.ps1"
@@ -377,12 +379,10 @@ class CredentialApplyTests(unittest.TestCase):
         self.config.write_text("{}", encoding="utf-8")
         generated = self.chezmoi("age-keygen")
         self.assertEqual(generated.returncode, 0, generated.stderr)
-        self.identity.write_text(generated.stdout, encoding="utf-8")
-        recipient = self.chezmoi("age-keygen", "-y", str(self.identity))
-        self.assertEqual(recipient.returncode, 0, recipient.stderr)
+        recipient = write_age_fixture(self.identity, generated.stdout)
         self.config.write_text(json.dumps({
             "encryption": "age", "useBuiltinAge": True,
-            "age": {"identity": str(self.identity), "recipient": recipient.stdout.strip()},
+            "age": {"identity": str(self.identity), "recipient": recipient},
             "data": {"llm_pwsh": PWSH.replace("\\", "/")},
             "interpreters": {"ps1": {"command": PWSH, "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]}},
         }), encoding="utf-8")

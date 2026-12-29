@@ -16,6 +16,8 @@ import unittest
 import uuid
 from pathlib import Path
 
+from llm_test_support import write_age_fixture
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = '.chezmoiscripts/run_after_moshi-pairing.ps1.tmpl'
@@ -121,8 +123,7 @@ class MoshiPairingTests(unittest.TestCase):
         self.put('endpoint', API)
         self.put('status', UNPAIRED)
         self.put('paired', json.dumps(dict(json.loads(UNPAIRED), paired=True, hostId='host_fixture', displayName='fixture')))
-        self.identity.write_text(self.cm('age-keygen').stdout, encoding='utf-8')
-        recipient = self.cm('age-keygen', '-y', self.identity).stdout.strip()
+        recipient = write_age_fixture(self.identity, self.cm('age-keygen').stdout)
         self.config.write_text(json.dumps({
             'encryption': 'age', 'useBuiltinAge': True,
             'age': {'identity': str(self.identity), 'recipient': recipient},
